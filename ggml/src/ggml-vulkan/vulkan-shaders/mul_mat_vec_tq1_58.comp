@@ -7,6 +7,7 @@
 layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
 FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
+shared uint tq1_58_lut[81];
 
 void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
     uint a_offset, b_offset, d_offset;
@@ -15,6 +16,17 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
     const uint num_blocks_per_row = p.ncols / QUANT_K;
     const uint tid = gl_LocalInvocationID.x;
     const int limb_count[16] = int[16](13, 12, 12, 11, 10, 9, 8, 8, 7, 6, 5, 4, 4, 3, 2, 1);
+
+    for (uint i = tid; i < 81u; i += gl_WorkGroupSize.x) {
+        uint code = i;
+        uint packed = 0u;
+        [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+            packed |= (code % 3u) << (8u * k);
+            code /= 3u;
+        }
+        tq1_58_lut[i] = packed;
+    }
+    barrier();
 
     [[unroll]] for (uint j = 0u; j < NUM_COLS; ++j) {
         [[unroll]] for (uint i = 0u; i < NUM_ROWS; ++i) {
@@ -54,10 +66,13 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
                         rem = r_lo;
                     }
                     const uint e0 = chunk * 16u;
-                    [[unroll]] for (uint i = 0u; i < 16u; ++i) {
-                        const uint code = rem % 3u;
-                        rem /= 3u;
-                        sum += (FLOAT_TYPE(float(code)) - FLOAT_TYPE(1.0)) * FLOAT_TYPE(load_b_scalar(b_block + e0 + i));
+                    const uint b_vec = (b_block + e0) / 4u;
+                    [[unroll]] for (uint q = 0u; q < 4u; ++q) {
+                        const uint digit = rem % 81u;
+                        rem /= 81u;
+                        const vec4 c = vec4(unpack8(tq1_58_lut[digit])) - 1.0;
+                        const vec4 y = load_b_vec4(b_vec + q);
+                        sum += FLOAT_TYPE(dot(c, y));
                     }
                 }
                 temp[jcol][nrow] += d * sum;

@@ -842,6 +842,28 @@ static tq1_58_atomic_t g_tq1_58_row_max_key = 0;
 static tq1_58_spinlock_t g_tq1_58_row_init_lock = 0;
 static tq1_58_spinlock_t g_tq1_58_row_mutate_lock = 0;
 static tq1_58_spinlock_t g_tq1_58_row_locks[TQ1_58_ROW_STRIPES] = {0};
+static tq1_58_atomic_t g_tq1_58_digit4_lut_ready = 0;
+static uint32_t g_tq1_58_digit4_lut[81];
+
+static const uint32_t * tq1_58_digit4_lut_get(void) {
+    if (!tq1_58_atomic_load(&g_tq1_58_digit4_lut_ready)) {
+        tq1_58_lock(&g_tq1_58_row_init_lock);
+        if (!tq1_58_atomic_load(&g_tq1_58_digit4_lut_ready)) {
+            for (uint32_t i = 0; i < 81; ++i) {
+                uint32_t code = i;
+                uint32_t v = 0;
+                for (int k = 0; k < 4; ++k) {
+                    v |= (code % 3u) << (8 * k);
+                    code /= 3u;
+                }
+                g_tq1_58_digit4_lut[i] = v;
+            }
+            tq1_58_atomic_store(&g_tq1_58_digit4_lut_ready, 1);
+        }
+        tq1_58_unlock(&g_tq1_58_row_init_lock);
+    }
+    return g_tq1_58_digit4_lut;
+}
 
 static uint64_t tq1_58_row_sig(const block_tq1_58 * x, int nblocks) {
     const int idx[3] = { 0, nblocks / 2, nblocks - 1 };
@@ -860,6 +882,7 @@ static void tq1_58_row_to_tq1_0(const block_tq1_58 * src, block_tq1_0 * dst, int
     const uint32_t M = 43046721u;
     const uint64_t R = 428528437130ULL;
     static const int limb_count[16] = {13, 12, 12, 11, 10, 9, 8, 8, 7, 6, 5, 4, 4, 3, 2, 1};
+    const uint32_t * digit4_lut = tq1_58_digit4_lut_get();
     for (int b = 0; b < nblocks; ++b) {
         uint32_t limbs[13];
         for (int k = 0; k < 13; ++k) {
@@ -884,9 +907,14 @@ static void tq1_58_row_to_tq1_0(const block_tq1_58 * src, block_tq1_0 * dst, int
                 limbs[k] = (uint32_t) q;
                 rem = (uint32_t) r;
             }
-            for (int i = 0; i < 16; ++i) {
-                codes[16*j + i] = (uint8_t) (rem % 3u);
-                rem /= 3u;
+            uint8_t * out = codes + 16*j;
+            for (int d = 0; d < 4; ++d) {
+                const uint32_t v = digit4_lut[rem % 81u];
+                rem /= 81u;
+                out[4*d + 0] = (uint8_t) (v);
+                out[4*d + 1] = (uint8_t) (v >> 8);
+                out[4*d + 2] = (uint8_t) (v >> 16);
+                out[4*d + 3] = (uint8_t) (v >> 24);
             }
         }
 

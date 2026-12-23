@@ -22,7 +22,8 @@ language-model FFN weights were quantized to {-1, 0, +1} and packed as base-3:
   a three-block signature, and uses about 4.4 GB extra RAM for the pure model.
   CPU buffer free/set/clear/copy operations invalidate matching entries through
   a backend callback, so row shadows are released when models or buffers are
-  freed. CPU text-only generation measured 3.44 tok/s on 32 threads in the
+  freed. Row conversion decodes 16 trits through four 81-entry lookup digits
+  instead of per-trit div/mod loops. CPU text-only generation measured 3.44 tok/s on 32 threads in the
   latest run, up from 2.98 tok/s for the previous release (3.57 tok/s in the
   original QAT v2 check). The original
   ggml_vec_dot_tq1_58_q8_0 LUT path remains available for direct q8_0 callers.
@@ -96,9 +97,13 @@ language-model FFN weights were quantized to {-1, 0, +1} and packed as base-3:
   base-3 decoding in `types.glsl`, a dedicated `dequant_tq1_58.comp`, generic
   dequant/get-rows support, a dedicated `mul_mat_vec_tq1_58.comp` kernel, and a
   shared-memory chunk cache for `mul_mm.comp` (two 16-trit chunks decoded once
-  per row and BK tile). Cooperative-matrix decode functions are also provided.
-  On Radeon 8060S, PP64 = 335.08 t/s and TG32 = 6.48 t/s (previously TQ1_58
-  fell back to CPU at about 1.55 t/s). Greedy output matches the TQ1_0 repack.
+  per row and BK tile). The matvec path uses `vec4` activation loads and a
+  shared 81-entry 4-trit LUT, and the matmul path decodes each adjacent chunk
+  pair with one sequential limb pass. Cooperative-matrix decode functions are
+  also provided. On Radeon 8060S, an unloaded run measured PP64 = 335.08 t/s
+  and TG32 = 6.48 t/s; after the LUT/vec4/pair refinements, a shared-resource
+  run measured PP64 = 159.57 t/s vs TQ1_0 120.47 t/s and TG32 = 5.52 t/s vs
+  TQ1_0 10.69 t/s. Greedy output matches the TQ1_0 repack.
 - Metal native TQ1_58: added `dequantize_tq1_58` plus base-3 helpers in
   `dequantize.h`, `kernel_mul_mv_tq1_58_f32` (and the MUL_MAT_ID template),
   `kernel_mul_mm_tq1_58_*` / tensor variants, and host pipeline selection. These

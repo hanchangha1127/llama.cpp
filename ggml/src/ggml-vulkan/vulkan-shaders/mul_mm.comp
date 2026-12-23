@@ -414,17 +414,16 @@ void main() {
 
     for (uint block = start_k; block < end_k; block += BK) {
 #if defined(DATA_A_TQ1_58) && defined(MULMAT_QUANT)
-        for (uint t = gl_LocalInvocationID.x; t < BM * 2u; t += gl_WorkGroupSize.x) {
-            const uint m = t >> 1u;
-            const uint c = t & 1u;
+        for (uint m = gl_LocalInvocationID.x; m < BM; m += gl_WorkGroupSize.x) {
             const uint pair_idx = pos_a + m * (p.stride_a >> 1u);
             const uint ib = pair_idx / 128u;
-            const uint chunk = ((pair_idx % 128u) >> 3u) + c;
+            const uint chunk0 = (pair_idx % 128u) >> 3u;
             const block_tq1_58 blk = a_tq1_58.data[ib];
-            tq1_58_shm_chunks[m * 2u + c] = tq1_58_chunk_codes(blk, chunk);
-            if (c == 0u) {
-                tq1_58_shm_scale[m] = tq1_58_scale(blk);
-            }
+            uint codes0, codes1;
+            tq1_58_chunk_pair_codes(blk, chunk0, codes0, codes1);
+            tq1_58_shm_chunks[m * 2u + 0u] = codes0;
+            tq1_58_shm_chunks[m * 2u + 1u] = codes1;
+            tq1_58_shm_scale[m] = tq1_58_scale(blk);
         }
         barrier();
 #endif

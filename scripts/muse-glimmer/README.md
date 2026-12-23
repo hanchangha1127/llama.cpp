@@ -155,8 +155,11 @@ TQ1_0 repacks and bundles the repacker/QAT scripts under `scripts/`.
   checks and range invalidation when CPU buffers are freed or mutated; measured
   TG on 32 threads improved from 2.98 to 3.44 tok/s.
 - Vulkan implements native TQ1_58 dequantize, get-rows, matvec, and matmul
-  shaders (shared chunk decode per tile); measured PP64 = 335.08 tok/s and
-  TG32 = 6.48 tok/s on Radeon 8060S. Metal matvec/matmul/dequantize kernels are
+  shaders (vec4 activation loads with a shared 81-entry trit LUT in matvec and
+  paired chunk decoding in matmul). An unloaded Radeon 8060S run measured
+  PP64 = 335.08 tok/s and TG32 = 6.48 tok/s; a later shared-resource run
+  measured PP64 = 159.57 vs TQ1_0 120.47 tok/s and TG32 = 5.52 vs 10.69 tok/s.
+  Metal matvec/matmul/dequantize kernels are
   present but were not hardware-tested in the Windows build environment.
 - Tests: `test-quantize-fns` covers TQ1_58 roundtrip, imatrix weighting, and
   CPU row-cache invalidation; `gguf-py/tests` covers TQ1_58/FP4 quantizers and

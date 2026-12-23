@@ -444,6 +444,16 @@ uint tq1_58_mulhi(const uint cur_hi, const uint cur_lo) {
     return p3 + mid_hi + carry;
 }
 
+uint tq1_58_unpack16(uint rem) {
+    uint packed = 0u;
+    for (uint i = 0u; i < 16u; ++i) {
+        const uint c = rem % 3u;
+        rem /= 3u;
+        packed |= c << (2u * i);
+    }
+    return packed;
+}
+
 // Extracts base-3^16 chunk `chunk` (16 trits) as packed 2-bit codes.
 uint tq1_58_chunk_codes(const block_tq1_58 blk, const uint chunk) {
     const int limb_count[16] = int[16](13, 12, 12, 11, 10, 9, 8, 8, 7, 6, 5, 4, 4, 3, 2, 1);
@@ -471,13 +481,43 @@ uint tq1_58_chunk_codes(const block_tq1_58 blk, const uint chunk) {
             rem = r_lo;
         }
     }
-    uint packed = 0u;
-    for (uint i = 0u; i < 16u; ++i) {
-        const uint c = rem % 3u;
-        rem /= 3u;
-        packed |= c << (2u * i);
+    return tq1_58_unpack16(rem);
+}
+
+// Extracts two consecutive base-3^16 chunks with one sequential limb pass.
+void tq1_58_chunk_pair_codes(const block_tq1_58 blk, const uint chunk0, out uint codes0, out uint codes1) {
+    const int limb_count[16] = int[16](13, 12, 12, 11, 10, 9, 8, 8, 7, 6, 5, 4, 4, 3, 2, 1);
+    uint limbs[13];
+    for (uint k = 0u; k < 13u; ++k) {
+        limbs[k] = tq1_58_limb(blk, k);
     }
-    return packed;
+    uint rem = 0u;
+    codes0 = 0u;
+    codes1 = 0u;
+    for (uint j = 0u; j <= chunk0 + 1u; ++j) {
+        rem = 0u;
+        for (int k = limb_count[j] - 1; k >= 0; --k) {
+            const uint cur_hi = rem;
+            const uint cur_lo = limbs[k];
+            uint q = tq1_58_mulhi(cur_hi, cur_lo);
+            uint prod_hi, prod_lo;
+            umulExtended(q, 43046721u, prod_hi, prod_lo);
+            const uint borrow = cur_lo < prod_lo ? 1u : 0u;
+            uint r_lo = cur_lo - prod_lo;
+            const uint r_hi = cur_hi - prod_hi - borrow;
+            if (r_hi != 0u || r_lo >= 43046721u) {
+                r_lo -= 43046721u;
+                q += 1u;
+            }
+            limbs[k] = q;
+            rem = r_lo;
+        }
+        if (j == chunk0) {
+            codes0 = tq1_58_unpack16(rem);
+        } else if (j == chunk0 + 1u) {
+            codes1 = tq1_58_unpack16(rem);
+        }
+    }
 }
 
 #if defined(DATA_A_TQ1_58)
