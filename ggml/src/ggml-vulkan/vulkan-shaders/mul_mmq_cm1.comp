@@ -115,7 +115,7 @@ const uint QPITCH = BK_STEP * (BK / 4) + 4;
 shared uint32_t buf_a_qs[BM * QPITCH];
 #if defined(DATA_A_Q4_1) || defined(DATA_A_Q5_1) || defined(DATA_A_Q4_K) || defined(DATA_A_Q5_K)
 shared vec2 buf_a_dm[BM * BK_STEP];   // .x = d, .y = m
-#elif defined(DATA_A_TQ1_0) && !defined(MUL_MAT_ID)
+#elif defined(DATA_A_TQ1_0)
 shared float buf_a_d[BM];
 #else
 shared float buf_a_d[BM * BK_STEP * KSCALES];
@@ -281,8 +281,8 @@ void main() {
     const uint A_LOADS = (BM + loadstride_a - 1) / loadstride_a;
     const uint B_LOADS = (BN + loadstride_b - 1) / loadstride_b;
 
-#if defined(DATA_A_TQ1_0) && !defined(MUL_MAT_ID)
-    block_a_tq1_half pre_a[A_LOADS];
+#if defined(DATA_A_TQ1_0)
+    block_a_tq1_tile pre_a[A_LOADS];
 #else
     block_a_prefetch pre_a[A_LOADS * BK_STEP];
 #endif
@@ -432,7 +432,7 @@ void main() {
                 float scale_a[CM_ELEMS];
                 float nbias_a[CM_ELEMS];
                 [[unroll]] for (uint e = 0; e < CM_ELEMS; e++) {
-#if defined(DATA_A_TQ1_0) && !defined(MUL_MAT_ID)
+#if defined(DATA_A_TQ1_0)
                     scale_a[e] = buf_a_d[a_row0 + r * TM + cm_elem_row(e)];
 #else
                     scale_a[e] = buf_a_d[ks * BM + a_row0 + r * TM + cm_elem_row(e)];

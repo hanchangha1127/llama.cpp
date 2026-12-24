@@ -123,9 +123,9 @@ language-model FFN weights were quantized to {-1, 0, +1} and packed as base-3:
   automatically invalidated on buffer free/clear/write/copy and device destroy,
   with graceful OOM fallback and `GGML_VK_TQ1_58_NO_SHADOW=1` opt-out). Prompt
   processing uses integer cooperative-matrix `TQ1_0` kernels (`mul_mmq_cm1` for
-  both `MUL_MAT` and `MUL_MAT_ID`, with fused 128-element half-block prefetch
-  `block_a_tq1_half`, sequential `*3` SWAR unpacking `tq1_0_unpack4_i8`, and
-  shared `buf_a_d[BM]` scales), while single-token decode uses an optimized
+  both `MUL_MAT` [128-element fused half-block] and `MUL_MAT_ID` [64-element
+  fused quarter-block] via `block_a_tq1_tile`, sequential `*3` SWAR unpacking
+  `tq1_0_unpack4_i8`, and shared `buf_a_d[BM]` scales), while single-token decode uses an optimized
   `mul_mat_vec_tq1_0.comp` (256-entry shared LUT, hoisted block scale `d`, and
   `NUM_ROWS = 4` shared activation loads — tuned against `NUM_ROWS = 2` at
   19.23 t/s and `NUM_ROWS = 8` at 16.71 t/s). Native `GGML_TYPE_FP4` KV cache
@@ -410,58 +410,70 @@ Muse Glimmer 1.5 has no built-in MTP head or nextn tensors. The separate
 DFlash-2 drafter checkpoint and its local files have been removed; inference
 uses the target model alone.
 
-## Scale QAT and hybrid variant
+## QAT and hybrid variant
 
 Naive per-group ternary PTQ gave a WikiText-2 PPL of 64.70 +/- 2.29 (32 chunks of
 512 tokens, FP4 KV + FlashAttention) against 6.305 +/- 0.18 for the official
-Q4_K GGUF. Two QAT scale passes were added using WikiText-2 tokens collected
-from the official Q4_K model (the initial pass used 2,048 train tokens; v2 uses
-6,144 train and 2,048 validation tokens):
+Q4_K GGUF. Two initial QAT scale passes were added using WikiText-2 tokens
+collected from the official Q4_K model (the first pass used 2,048 train tokens;
+v2 uses 6,144 train and 2,048 validation tokens):
 
 - Pure ternary QAT: initialize scales with an imatrix-weighted ternary
   least-squares solution, then run 60 steps per layer of scale-only QAT with
   cosine LR, gradient clipping and 6,144 train tokens (2,048 validation tokens),
   minimizing MSE against the official Q4_K FFN output. Trits stay fixed during
   training by default and can be recomputed only when validation MSE improves;
-  a layer-0 check found the recomputed trits equal to the originals. PPL is
+  a layer-0 check found the recomputed trits equal to the originals. v2 PPL is
   16.93 +/- 0.51 and mean KLD vs official logits is 1.178 +/- 0.015, down from
   19.38 +/- 0.59 and 1.325 +/- 0.016 for the 30-step run.
 - Hybrid QAT: keep `gate_proj` and `up_proj` ternary and fix `down_proj` to the
   exact source INT4 (GGUF Q4_1). Run 60 steps per layer of gate/up scale-only
   QAT with cosine LR, gradient clipping and validation-gated trit recomputation
-  against the same target. PPL is 9.25 +/- 0.27 and mean KLD is 0.503 +/- 0.009,
+  against the same target. v2 PPL is 9.25 +/- 0.27 and mean KLD is 0.503 +/- 0.009,
   down from 9.88 +/- 0.29 and 0.572 +/- 0.009 for the 40-step run; validation
-  kept the original trits in every layer. This variant is stable on
-  `llama-server` chat completions; the pure ternary model can repeat or break
-  the channel format on chat prompts.
+  kept the original trits in every layer.
 
-Both `qat_ffn_scales.py` and `qat_hybrid_scales.py` expose optional trit
-training (`--trit-ste`, with `--trit-lr 5e-3` default and `--trit-lr 1e-2`
-best in sweeps, plus `--trit-freeze-zeros` to keep zero trits fixed) and make
-`--src-vl` / `--out-vl` optional for text-only experiments. Latent weights are
-initialized from the continuous normalized weights `clamp(w / alpha, -3, 3)`
-and updated with Adam + gradient clipping through a fused
-`_TernaryScaleBF16STE` custom autograd function (emitting BF16 weights directly
-and saving int8 trits for backward alongside FP16 STE fake-quantization on
-`alpha`). Full 52-layer experimental QAT v3 runs (`--trit-ste --trit-lr 1e-2`,
-60 steps, cosine LR, 6,144 train / 2,048 val tokens, WikiText-2 32 x 512 with
-FP4 KV against `official_logits.kld`) improved both variants substantially:
-- Hybrid v3 (experimental): 52-layer mean val rel MSE `0.1391 -> 0.0724`
-  (0.53% mean trit flips), PPL `9.2544 -> 9.0996 +/- 0.2658` (-1.67%),
-  mean KLD `0.5032 -> 0.4812 +/- 0.0090` (-4.37%), median KLD `0.2411 -> 0.2235`,
-  same top-1 `73.235% -> 73.615%`.
-- Pure v3 (experimental): 52-layer mean val rel MSE `0.2635 -> 0.1273`
-  (0.65% mean trit flips), PPL `16.9254 -> 15.8670 +/- 0.4739` (-6.25%),
-  mean KLD `1.1781 -> 1.1079 +/- 0.0151` (-5.95%), median KLD `0.6412`,
-  same top-1 `60.809%`, RMS delta-p `35.343%`.
-The published pure and hybrid v2 GGUFs retain the existing scale-only weights;
-experimental v3 GGUFs are staged separately without overwriting releases. For an
+Both `qat_ffn_scales.py` and `qat_hybrid_scales.py` expose full QAT v4
+capabilities (`--trit-ste`, `--post-norm-loss`, `--train-norms` [optimizing
+F32 `ffn_norm.weight` while keeping `post_ffw_norm.weight` frozen to prevent
+MSE shrinkage], `--auto-smooth-in` [per-layer AWQ/SmoothQuant power selection
+in `{0, 0.25, 0.5}`], `--batch-size`, `--split-grad-clip`, `--best-val-every`,
+`--polish-steps`, `--calib-x-dir`, comma/range `--layers`, and optional
+`--src-vl`/`--out-vl`), alongside `sync_vl_ffn.py` for fast lossless text->VL
+FFN/norm syncing and `qat_sequential.py`. Latent weights are initialized from
+`clamp(w / alpha, -3, 3)` and updated through `_TernaryScaleBF16STE`.
+Full 52-layer runs (WikiText-2 32 x 512, FP4 KV, `official_logits.kld`):
+- Hybrid v2 (previous, scale-only, WikiText-2 6K): PPL `9.2544 +/- 0.2692`,
+  mean KLD `0.5032 +/- 0.0091`, same top-1 `73.235%`.
+- Hybrid v3 (experimental, `--trit-ste --trit-lr 1e-2`, WikiText-2 6K): PPL `9.2544 -> 9.0996 +/- 0.2658`
+  (-1.67%), mean KLD `0.5032 -> 0.4812 +/- 0.0090` (-4.37%), same top-1 `73.615%`.
+- **Hybrid v4 (published)** (`--trit-ste`, default `--trit-lr 1e-2`, `--post-norm-loss
+  --train-norms --auto-smooth-in --split-grad-clip --batch-size 2048 --steps 120
+  --best-val-every 15 --polish-steps 20`, 16,384
+  multi-domain train tokens with `--parse-special`): 52-layer mean `post_norm`
+  `0.1557 -> 0.0778` (3.91% flips), **PPL `8.3488 +/- 0.2415`** (-9.79% vs v2;
+  quantization gap vs official `6.300` cut by 30.7%), **mean KLD `0.3819 +/- 0.0077`**
+  (-24.1% vs v2), median KLD `0.1649` (-31.6%), **same top-1 `76.483%`** (+3.25%p),
+  RMS delta-p `19.382%`; greedy chat cleanly transitions `to=self` -> `to=user`
+  where Hybrid v2 looped in `to=self`.
+- Pure v2 (previous, scale-only, WikiText-2 6K): PPL `16.9254 +/- 0.5084`,
+  mean KLD `1.1781 +/- 0.0154`.
+- Pure v3 (experimental, `--trit-ste --trit-lr 1e-2`, WikiText-2 6K): PPL `16.9254 -> 15.8670 +/- 0.4739`
+  (-6.25%), mean KLD `1.1781 -> 1.1079 +/- 0.0151` (-5.95%), same top-1 `60.809%`.
+- **Pure v4 (published)** (same v4 recipe as Hybrid v4): 52-layer mean `post_norm`
+  `0.2837 -> 0.1491` (4.54% flips), **PPL `13.1351 +/- 0.3920`** (-22.4% vs v2;
+  quantization gap vs official cut by 35.7%), **mean KLD `0.9041 +/- 0.0135`**
+  (-23.3% vs v2), median KLD `0.4834`, **same top-1 `64.816%`** (+4.01%p vs v3),
+  RMS delta-p `31.285%`; restores valid `to=self<|message|>` headers where Pure
+  v2 broke immediately.
+The published pure and hybrid text, VL, and compat TQ1_0 GGUFs carry the v4
+weights; v2 and v3 remain historical comparisons. For an
 intermediate-quality variant, `convert_ffn_down_q4_1.py --layers 0-3,48-51`
 converts any comma-separated list of layer indices or ranges to Q4_1, providing
 a size/quality point between the pure and hybrid files.
 
 Reference points on the same chunks: official Q4_K with F16 KV has PPL
-6.241 +/- 0.178; the hybrid model with F16 KV has PPL 9.657 +/- 0.281; replacing
+6.241 +/- 0.178; the v2 hybrid model with F16 KV has PPL 9.657 +/- 0.281; replacing
 all FFN weights with exact source Q4_1 gives PPL 6.305 +/- 0.180. FP4 KV
 therefore costs about 1% PPL on the official model and 2.3% on the hybrid model.
 
