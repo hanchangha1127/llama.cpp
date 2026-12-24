@@ -386,6 +386,32 @@ https://huggingface.co/HCHs/Muse-Glimmer-1.5-30B-INT4-FFN-1.58bit-Hybrid-GGUF.
 
 ## Deployment and reproducibility
 
+### RDNA3.5 configuration sweep (exclusive resources)
+
+The engine was re-tuned with the machine dedicated to inference (pure text
+TQ1_58, FP4 KV + FlashAttention, Radeon 8060S, gfx1151):
+
+- Runtime: `-t 1` was fastest for prompt processing (PP512 437.5 vs 420.6 t/s
+  at 2 threads and 418.0 t/s at 4 threads; TG was 23.5-23.6 t/s at all three).
+  `-b 2048 -ub 512` was best for PP512 (418.3 t/s vs 412.7 t/s at 256; 1024
+  was within noise). FP4 KV + FA on matched F16/Q8_0/Q4_0 speed within noise
+  while using less KV memory, so `-ctk fp4 -ctv fp4 -fa on` remains the default.
+- MMQ B81 tile: J=128, I=64, 128 threads, occupancy 3, Stream-K remained best.
+  I=128/256 threads was about 5% slower, J=64 was about 10% slower, occupancy
+  1/2/4 and disabling Stream-K were neutral within run variance, and the TQ2_0
+  MMQ shadow was neutral versus B81. The existing B81 configs were retained.
+- FP4 GQA-16 FlashAttention tile: the existing (256 threads, occupancy 4,
+  nbatch_fa 32, nbatch_K 64) config beat 256/3/64/64, 256/4/64/64 and
+  256/5/32/64 by about 0.5-1% TG and was retained.
+- B81 single-token decode: the existing one-warp-per-row shared-LUT kernels
+  beat a 4-row block variant by about 12% TG and a direct global-LUT variant by
+  about 8% TG, so the shared-LUT layout was retained.
+- Hybrid model: `-t 1` gave the best PP512 (419.3 vs 410.4 t/s at 2 threads),
+  while TG was similar (17.85 vs 18.14 t/s), matching the pure model choice.
+
+The release launchers for text and server now use `-t 1 -b 2048 -ub 512`; the
+VL launcher keeps `-t 8` because the vision path was not part of this sweep.
+
 - `scripts/muse-glimmer/` contains CLI-driven versions of the base quantizer,
   TQ1_58 header upgrade, imatrix + activation calibration, pure and hybrid QAT
   scripts, metadata patcher, and Windows launcher/download scripts.
@@ -422,10 +448,10 @@ across tensor workers.
 
     python scripts/muse-glimmer/repack_tq1_0.py \
       --src Muse-Glimmer-1.5-30B-INT4-FFN-1.58bit.gguf \
-      --dst Muse-Glimmer-1.5-30B-INT4-FFN-1.58bit-TQ1_0.gguf
+      --dst compat/Muse-Glimmer-1.5-30B-INT4-FFN-1.58bit-TQ1_0.gguf
 
     python scripts/muse-glimmer/repack_tq1_0.py \
-      --src Muse-Glimmer-1.5-30B-INT4-FFN-1.58bit-TQ1_0.gguf \
+      --src compat/Muse-Glimmer-1.5-30B-INT4-FFN-1.58bit-TQ1_0.gguf \
       --dst Muse-Glimmer-1.5-30B-INT4-FFN-1.58bit-TQ1_58.gguf --to tq1_58
 
 The default direction adds one byte per 256 weights: the pure text tensor

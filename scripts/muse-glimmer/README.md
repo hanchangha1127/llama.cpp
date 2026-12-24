@@ -121,9 +121,9 @@ run on upstream llama.cpp builds, and can convert TQ1_0 back to TQ1_58:
 ```bash
 python scripts/muse-glimmer/repack_tq1_0.py \
   --src Muse-Glimmer-1.5-30B-INT4-FFN-1.58bit.gguf \
-  --dst Muse-Glimmer-1.5-30B-INT4-FFN-1.58bit-TQ1_0.gguf
+  --dst compat/Muse-Glimmer-1.5-30B-INT4-FFN-1.58bit-TQ1_0.gguf
 python scripts/muse-glimmer/repack_tq1_0.py \
-  --src Muse-Glimmer-1.5-30B-INT4-FFN-1.58bit-TQ1_0.gguf \
+  --src compat/Muse-Glimmer-1.5-30B-INT4-FFN-1.58bit-TQ1_0.gguf \
   --dst Muse-Glimmer-1.5-30B-INT4-FFN-1.58bit-TQ1_58.gguf --to tq1_58
 ```
 
@@ -165,3 +165,9 @@ TQ1_0 repacks and bundles the repacker/QAT scripts under `scripts/`.
   CPU row-cache invalidation; `gguf-py/tests` covers TQ1_58/FP4 quantizers and
   repacking; `.github/workflows/muse-glimmer.yml` builds and runs the CPU and
   Vulkan checks.
+- RDNA3.5 tuning with exclusive resources kept the existing J=128/I=64/128-thread/
+  occupancy-3/Stream-K B81 MMQ tile and the FP4 GQA-16 FA tile. The best runtime
+  settings were `-t 1 -b 2048 -ub 512 -ctk fp4 -ctv fp4 -fa on` (PP512 437.5 t/s
+  vs 420.6 t/s at 2 threads; TG 23.5 t/s).
+- Hugging Face repositories keep 2 main TQ1_58 GGUFs at the root and store the
+  lossless TQ1_0 compatibility repacks under `compat/`.
