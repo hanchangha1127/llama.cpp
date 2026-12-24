@@ -18,6 +18,7 @@ FFN tensor layout in GGUF (custom, documented in metadata):
 """
 
 import argparse
+import atexit
 import concurrent.futures
 import hashlib
 import json
@@ -68,7 +69,8 @@ class Shards:
         if root is None:
             root = ROOT
         self.root = root
-        idx = json.load(open(os.path.join(root, "model.safetensors.index.json"), encoding="utf-8"))
+        with open(os.path.join(root, "model.safetensors.index.json"), encoding="utf-8") as f:
+            idx = json.load(f)
         self.wm = idx["weight_map"]
         self.headers = {}
         self.mmaps = {}
@@ -391,10 +393,21 @@ _SHARDS = None
 _OUT_FH = None
 
 
+def _close_worker():
+    global _SHARDS, _OUT_FH
+    if _OUT_FH is not None:
+        _OUT_FH.close()
+        _OUT_FH = None
+    if _SHARDS is not None:
+        _SHARDS.close()
+        _SHARDS = None
+
+
 def init_worker(root, out_path):
     global _SHARDS, _OUT_FH
     _SHARDS = Shards(root)
     _OUT_FH = open(out_path, "r+b", buffering=0)
+    atexit.register(_close_worker)
 
 
 def write_out(offset, data):
@@ -753,8 +766,6 @@ def main():
         nb = nbytes_for(o["dims"], o["type"])
         vision_descs.append({"name": o["name"], "dims": o["dims"], "type": o["type"], "nbytes": nb, "task": spec})
     # verify official mmproj layout sizes
-    for i, d in enumerate(vision_descs):
-        assert d["offset"] if False else True
     official_mm_end = max(o["offset"] + d["nbytes"] for o, d in zip(official_mm_infos, vision_descs))
     assert official_mm_end == OFFICIAL_MMPROJ_SIZE - mm_hdr["data_start"], (official_mm_end,)
     # verify contiguous alignment

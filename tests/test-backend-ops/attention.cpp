@@ -1631,6 +1631,19 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     }
 
     // Small head sizes can need fewer threads than the default scalar Vulkan workgroup.
+    for (int hs : {64, 128}) {
+        for (int nr2 : {1, 8}) {
+            for (int kv : {113, 512}) {
+                for (int nb : {1, 3, 32}) {
+                    test_cases.emplace_back(new test_flash_attn_ext(
+                                hs, hs, 2, {nr2, 1}, kv, nb, true, false, 0.0f, 0.0f, GGML_PREC_F32, GGML_TYPE_FP4, GGML_TYPE_FP4, {0, 1, 2, 3}, true));
+                }
+            }
+        }
+    }
+    test_cases.emplace_back(new test_flash_attn_ext(
+                128, 128, 2, {8, 1}, 512, 1, true, false, 0.0f, 0.0f, GGML_PREC_F32, GGML_TYPE_FP4, GGML_TYPE_FP4, {0, 2, 1, 3}, true));
+
     for (int h : {8, 16}) {
         for (int nb : {1, 5}) {
             test_cases.emplace_back(new test_flash_attn_ext(h, h, 4, {2, 1}, 128, nb));

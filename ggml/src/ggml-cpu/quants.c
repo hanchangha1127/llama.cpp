@@ -696,6 +696,49 @@ void ggml_vec_dot_fp4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void
     const block_fp4 * GGML_RESTRICT x = vx;
     const block_q8_0 * GGML_RESTRICT y = vy;
 
+#if defined(__AVX2__)
+    const __m256i lut256 = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *) kvalues_fp4));
+    const __m256i m4b    = _mm256_set1_epi8(0x0F);
+    const __m256i mone   = _mm256_set1_epi16(1);
+    __m256 acc = _mm256_setzero_ps();
+
+    for (int i = 0; i < nb; ++i) {
+        const __m256i qx     = _mm256_loadu_si256((const __m256i *) x[i].qs);
+        const __m256i lo_nib = _mm256_and_si256(qx, m4b);
+        const __m256i hi_nib = _mm256_and_si256(_mm256_srli_epi16(qx, 4), m4b);
+        const __m256i lo_val = _mm256_shuffle_epi8(lut256, lo_nib);
+        const __m256i hi_val = _mm256_shuffle_epi8(lut256, hi_nib);
+        const __m256i ilo    = _mm256_unpacklo_epi8(lo_val, hi_val);
+        const __m256i ihi    = _mm256_unpackhi_epi8(lo_val, hi_val);
+        const __m256i w0     = _mm256_permute2x128_si256(ilo, ihi, 0x20);
+        const __m256i w1     = _mm256_permute2x128_si256(ilo, ihi, 0x31);
+
+        const __m256i y0    = _mm256_loadu_si256((const __m256i *) y[2*i + 0].qs);
+        const __m256i y1    = _mm256_loadu_si256((const __m256i *) y[2*i + 1].qs);
+        const __m256i p0_16 = _mm256_maddubs_epi16(_mm256_sign_epi8(w0, w0), _mm256_sign_epi8(y0, w0));
+        const __m256i p1_16 = _mm256_maddubs_epi16(_mm256_sign_epi8(w1, w1), _mm256_sign_epi8(y1, w1));
+        const __m256i p0_32 = _mm256_madd_epi16(p0_16, mone);
+        const __m256i p1_32 = _mm256_madd_epi16(p1_16, mone);
+
+        const float dx = GGML_CPU_FP16_TO_FP32(x[i].d) * 0.5f;
+        const __m256 d0 = _mm256_set1_ps(dx * GGML_CPU_FP16_TO_FP32(y[2*i + 0].d));
+        const __m256 d1 = _mm256_set1_ps(dx * GGML_CPU_FP16_TO_FP32(y[2*i + 1].d));
+#if defined(__FMA__)
+        acc = _mm256_fmadd_ps(d0, _mm256_cvtepi32_ps(p0_32), acc);
+        acc = _mm256_fmadd_ps(d1, _mm256_cvtepi32_ps(p1_32), acc);
+#else
+        acc = _mm256_add_ps(acc, _mm256_mul_ps(d0, _mm256_cvtepi32_ps(p0_32)));
+        acc = _mm256_add_ps(acc, _mm256_mul_ps(d1, _mm256_cvtepi32_ps(p1_32)));
+#endif
+    }
+
+    const __m128 lo4 = _mm256_castps256_ps128(acc);
+    const __m128 hi4 = _mm256_extractf128_ps(acc, 1);
+    __m128 sum4 = _mm_add_ps(lo4, hi4);
+    sum4 = _mm_add_ps(sum4, _mm_movehl_ps(sum4, sum4));
+    sum4 = _mm_add_ss(sum4, _mm_shuffle_ps(sum4, sum4, 1));
+    *s = _mm_cvtss_f32(sum4);
+#else
     float sumf = 0.0f;
     for (int i = 0; i < nb; ++i) {
         int sumi0 = 0;
@@ -716,6 +759,7 @@ void ggml_vec_dot_fp4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void
     }
 
     *s = sumf;
+#endif
 }
 
 // Cached TQ1_58 -> TQ1_0 row shadow for the CPU backend. The standard TQ1_0

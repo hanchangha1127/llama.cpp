@@ -66,7 +66,9 @@ llama-calib-dump -m Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf -f wiki.train.raw \
 
 `llama-calib-dump` writes `ffn_norm-<layer>.bin` (FFN input) and
 `ffn_out-<layer>.bin` (FFN output target) for all 52 layers. All token logits are
-requested so the last layer is evaluated for every token.
+requested so the last layer is evaluated for every token. Missing output
+directories are created automatically and each tensor file is truncated on first
+write so re-runs into the same directory do not append duplicate data.
 
 4a. Pure ternary scale QAT v2 (60 steps, cosine LR, gradient clipping, 6,144 train / 2,048 validation tokens):
 
@@ -79,14 +81,40 @@ python scripts/muse-glimmer/qat_ffn_scales.py \
   --auto-recompute-trits
 ```
 
-Add `--trit-ste --trit-lr 5e-3` to also update ternary weights with
-straight-through Adam + gradient clipping from continuous normalized weights
-(`clamp(w / alpha, -3, 3)`) and FP16 STE fake-quantization on `alpha`. On a
-layer-0 check (6,144 train / 2,048 val tokens), `--trit-ste --trit-lr 5e-3`
-lowered validation relative MSE from 0.0199 (scale-only) to 0.0185 (-7.0%,
-2.48M trit flips), replacing an earlier sign-step implementation that diverged
-to 0.6617. The published pure v2 GGUFs retain the existing scale-only weights.
+Add `--trit-ste --trit-lr 1e-2` to either `qat_ffn_scales.py` or
+`qat_hybrid_scales.py` to also update ternary weights with straight-through
+Adam + gradient clipping from continuous normalized weights
+(`clamp(w / alpha, -3, 3)`) and FP16 STE fake-quantization on `alpha`. The
+ternary/scale STE is a fused `torch.autograd.Function`
+(`_TernaryScaleBF16STE`) that emits the BF16 weight directly and saves int8
+trits for backward, avoiding several full-size FP32 temporaries per matrix.
+Each layer logs the percentage of flipped trits, and the run ends with the
+mean initial/final validation relative MSE and total flip rate.
 `--trit-freeze-zeros` restricts updates to originally nonzero trits.
+
+`--src-vl` / `--out-vl` are optional in both QAT scripts: omit them to write a
+text-only experimental GGUF (for example into a staging directory) without
+copying the VL file. `--layers A-B --skip-copy` resumes an interrupted run on
+an existing output file.
+
+Layer 0 / 19 sweep (6,144 train / 2,048 val tokens, 60 steps, cosine LR):
+
+| Variant | Layer | scale-only v2 | `--trit-lr 5e-3` | `--trit-lr 1e-2` |
+| --- | ---: | ---: | ---: | ---: |
+| Hybrid | 0 | 0.0083 | 0.0077 | **0.0076** (0.71% flips) |
+| Hybrid | 19 | 0.1274 | 0.1224 | **0.1193** (0.27% flips) |
+| Pure | 0 | 0.0199 | 0.0186 | **0.0182** (1.06% flips) |
+| Pure | 19 | 0.2318 | 0.2232 | **0.2178** (0.30% flips) |
+
+Full 52-layer experimental runs with `--trit-ste --trit-lr 1e-2` (staged
+separately, published v2 GGUFs unchanged):
+
+| Variant | 52-layer mean val rel MSE | Mean trit flips | WikiText-2 PPL (v2 -> v3) | KLD vs official (v2 -> v3) |
+| --- | ---: | ---: | ---: | ---: |
+| Hybrid v3 (experimental) | `0.1391 -> 0.0724` | `0.53%` | `9.254 -> 9.100` (-1.67%) | `0.503 -> 0.481` (-4.37%) |
+| Pure v3 (experimental) | `0.2635 -> 0.1273` | `0.65%` | `16.925 -> 15.867` (-6.25%) | `1.178 -> 1.108` (-5.95%) |
+
+The published pure and hybrid v2 GGUFs retain the existing scale-only weights.
 
 For an intermediate-quality variant, `convert_ffn_down_q4_1.py --layers 0-3,48-51`
 converts any comma-separated list of layer indices or ranges to Q4_1, producing
@@ -150,37 +178,58 @@ TQ1_0 repacks and bundles the repacker/QAT scripts under `scripts/`.
 ## Backend and verification notes
 
 - RDNA3.5/RDNA4_M uses one compact 58-byte base-81 shadow per TQ1_58 tensor for
-  MMQ, fused gate/up MMQ, and single-token decode, replacing the previous TQ2_0
-  MMQ shadow plus separate decode shadows. Extra device memory drops from about
-  10.0 GB to 4.7 GB for the pure model (6.7 GB to 3.1 GB for the hybrid model).
-  Other GPU architectures stay on the TQ2_0 path without allocating duplicate
-  B81 decode shadows, and device shadow caches are invalidated on buffer free
-  and tensor mutation hooks.
+  MMQ, fused gate/up MMQ, and single-token decode (with L1-cached
+  `k_tq1_b81_lut[81]` also shared by batch `vec_dot_tq1_b81_q8_1_generic`),
+  replacing the previous TQ2_0 MMQ shadow plus separate decode shadows. Extra
+  device memory drops from about 10.0 GB to 4.7 GB for the pure model (6.7 GB
+  to 3.1 GB for the hybrid model). Non-contiguous `TQ1_58` tensors safely fall
+  back instead of aborting, GPU `GGML_OP_CPY` supports `F32 <-> FP4` with
+  CPU-aligned FP16 scale rounding, and `dequantize_block_tq1_58` decodes one
+  full block per thread using multiply-high base-3 math. Other GPU
+  architectures stay on the TQ2_0 path without allocating duplicate B81 decode
+  shadows, and device shadow caches are invalidated on buffer free and tensor
+  mutation hooks.
 - CPU fallback uses a shared TQ1_0 row cache guarded by 128 cache-line-padded
   distributed reader counters + writer drain, with full-row signatures and
   interval-overlap range invalidation on all host buffer frees (including
   `mmap`/`from_ptr`) and mutations; measured TG on 32 threads is 3.47 tok/s
   (up from 2.98 tok/s).
-- Vulkan implements native TQ1_58 dequantize (1 thread per 256-weight block),
-  get-rows, matvec (`vec4` loads, shared 81-entry trit LUT, `NUM_COLS`-reused
-  decoding, multiply-high base-81), and full-block 16-chunk shared-memory
-  matmul (`MmTypeA == GGML_TYPE_TQ1_58`). Verified full-power Radeon 8060S runs
-  measure PP64 = 182.12 tok/s, PP128 = 311.44 tok/s, PP512 = 306.13 tok/s, and
-  TG32 = 8.12–8.26 tok/s (up from 6.48 tok/s), matching ROCm0 greedy output.
+- Vulkan implements native TQ1_58 dequantize/get-rows/matvec/matmul, a lazy
+  GPU `TQ1_0` shadow cache (`tq1_58_to_tq1_0.comp`, ~4.37 GB Pure / ~2.91 GB
+  Hybrid, automatically invalidated on buffer free/clear/write/copy, opt-out via
+  `GGML_VK_TQ1_58_NO_SHADOW=1`), an optimized 256-entry LUT `mul_mat_vec_tq1_0.comp`
+  (`NUM_ROWS = 4`, hoisted scale `d`, shared activation loads), integer
+  cooperative-matrix `TQ1_0` prompt processing (`mul_mmq_cm1` with fused
+  128-element half-block prefetch, sequential `*3` SWAR unpacking
+  `tq1_0_unpack4_i8`, and shared `buf_a_d[BM]` scales for both `MUL_MAT` and
+  `MUL_MAT_ID`), and native `GGML_TYPE_FP4` KV cache (`SET_ROWS`, IEEE-754 RTE
+  `CPY`, `dequant_fp4_transpose`, `FLASH_ATTN_EXT`). Verified Radeon 8060S runs
+  measure Pure F16 KV PP512 = 389.46 +/- 9.99 tok/s (up +16.4% from 334.65 tok/s;
+  TG32 = 20.33 / TG64 = 20.37 tok/s, 3.14x over original 6.48 tok/s and matching
+  the optimized `TQ1_0` repack at 20.48 tok/s), Pure FP4 KV PP512 = 385.27 +/-
+  9.67 tok/s (+12.5%, TG64 = 19.62 tok/s), and Hybrid FP4 KV PP512 = 371.12 +/-
+  4.24 tok/s (+15.7%, TG64 = 14.87 tok/s), matching ROCm0 greedy output on Pure
+  and Hybrid F16 KV and 4-chunk WikiText-2 PPL (20.28 +/- 1.80 vs 20.07 +/- 1.77).
   Metal matvec/matmul/dequantize kernels include row bounds checks and 32-lane
   SIMD decoding, but were not hardware-tested in the Windows build environment.
-- Tests: `test-quantize-fns` covers TQ1_58 roundtrip, 4-row imatrix weighting,
-  FP4/TQ1_58 row validation, and CPU row-cache invalidation (including
-  concurrent 4-thread stress); `test-backend-ops` passes 16/16 TQ1_58 `MUL_MAT`
-  cases on CPU, ROCm0, and Vulkan0; `gguf-py/tests` (21 tests) covers
-  TQ1_58/FP4 quantizers, layer parsing, and repacking;
-  `.github/workflows/muse-glimmer.yml` runs the CPU tests and Vulkan build.
+- Tests: `test-quantize-fns` covers TQ1_58 roundtrip, AVX2 `ggml_vec_dot_fp4_q8_0`,
+  4-row imatrix weighting, FP4/TQ1_58 row validation, and CPU row-cache
+  invalidation (including concurrent 4-thread stress); `test-backend-ops` passes
+  19/19 TQ1_58 `MUL_MAT` cases on CPU/ROCm0 (18/18 on Vulkan0 both shadow ON
+  and `NO_SHADOW=1`), 16/16 `MUL_MAT` tq1_0 and 16/16 `MUL_MAT_ID` tq1_58/tq1_0
+  on Vulkan0, plus 8/8 `SET_ROWS` fp4, 5/5 `CPY` fp4, and 25/25
+  `FLASH_ATTN_EXT` fp4 across CPU, ROCm0, and Vulkan0; `gguf-py/tests` (21
+  tests) covers TQ1_58/FP4 quantizers, layer parsing, and repacking;
+  `.github/workflows/muse-glimmer.yml` runs the CPU TQ1_58 + FP4 tests and
+  Vulkan build.
 - RDNA3.5 tuning with exclusive resources kept the existing J=128/I=64/128-thread/
-  occupancy-3/Stream-K B81 MMQ tile and the FP4 GQA-16 FA tile (now with
-  register-only E2M1 decoding). The best runtime settings are
-  `-t 1 -b 2048 -ub 512 -ctk fp4 -ctv fp4 -fa on` (full-power verification:
-  Pure PP128 376.50 / PP512 402.78 / TG64 22.73 t/s, depth-2048 TG64 21.70 t/s;
-  Hybrid PP512 391.86 / TG64 17.93 t/s). `run-vl.bat` also defaults to
-  `-ctk fp4 -ctv fp4 -fa on` and forwards extra CLI arguments.
+  occupancy-3/Stream-K B81 MMQ tile (upgraded to single 32-bit `memcpy` global
+  loads and pure 32-bit B81 decode extraction) and the FP4 GQA-16 FA tile (with
+  register-only E2M1 decoding and RDNA4_M support). The best runtime settings
+  are `-t 1 -b 2048 -ub 512 -ctk fp4 -ctv fp4 -fa on` (full-power verification:
+  Pure PP4 80.08 / PP128 393.56 / PP512 423.36 / TG64 22.45–22.89 t/s,
+  depth-2048 TG64 21.70 t/s; Hybrid PP4 59.72–60.90 / PP512 397.04–399.97 /
+  TG64 17.39–17.91 t/s). `run-vl.bat` also defaults to `-ctk fp4 -ctv fp4 -fa on`
+  and forwards extra CLI arguments.
 - Hugging Face repositories keep 2 main TQ1_58 GGUFs at the root and store the
   lossless TQ1_0 compatibility repacks under `compat/`.

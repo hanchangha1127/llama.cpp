@@ -2,6 +2,7 @@
 
 *.a
 *.bat
+!scripts/muse-glimmer/release/*.bat
 *.bin
 *.d
 *.dll

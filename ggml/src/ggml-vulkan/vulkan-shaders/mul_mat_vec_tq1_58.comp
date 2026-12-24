@@ -14,6 +14,7 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
     get_offsets(a_offset, b_offset, d_offset);
 
     const uint num_blocks_per_row = p.ncols / QUANT_K;
+    const uint row_stride = p.stride_a / QUANT_K;
     const uint tid = gl_LocalInvocationID.x;
     const int limb_count[16] = int[16](13, 12, 12, 11, 10, 9, 8, 8, 7, 6, 5, 4, 4, 3, 2, 1);
 
@@ -34,55 +35,71 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
         }
     }
 
-    for (uint nrow = 0u; nrow < num_rows; ++nrow) {
-        const uint row_base = a_offset + (first_row + nrow) * num_blocks_per_row;
-        for (uint ib = tid; ib < num_blocks_per_row; ib += gl_WorkGroupSize.x) {
-            const block_tq1_58 blk = data_a[row_base + ib];
-            const FLOAT_TYPE d = FLOAT_TYPE(tq1_58_scale(blk));
-            uint limbs[13];
-            [[unroll]] for (uint k = 0u; k < 13u; ++k) {
-                limbs[k] = tq1_58_limb(blk, k);
-            }
-            FLOAT_TYPE col_sum[NUM_COLS];
-            [[unroll]] for (uint jcol = 0u; jcol < NUM_COLS; ++jcol) {
-                col_sum[jcol] = FLOAT_TYPE(0);
-            }
-            for (uint chunk = 0u; chunk < 16u; ++chunk) {
-                uint rem = 0u;
-                for (int k = limb_count[chunk] - 1; k >= 0; --k) {
-                    const uint cur_hi = rem;
-                    const uint cur_lo = limbs[k];
-                    uint q = tq1_58_mulhi(cur_hi, cur_lo);
-                    uint prod_hi, prod_lo;
-                    umulExtended(q, 43046721u, prod_hi, prod_lo);
-                    const uint borrow = cur_lo < prod_lo ? 1u : 0u;
-                    uint r_lo = cur_lo - prod_lo;
-                    const uint r_hi = cur_hi - prod_hi - borrow;
-                    if (r_hi != 0u || r_lo >= 43046721u) {
-                        r_lo -= 43046721u;
-                        q += 1u;
-                    }
-                    limbs[k] = q;
-                    rem = r_lo;
+    // Flatten (nrow, ib) across all lanes in the workgroup so narrow-K matrices
+    // (e.g. K=6656 -> 26 blocks/row) keep all 64 lanes busy instead of leaving >50% idle.
+    const uint total_blocks = num_rows * num_blocks_per_row;
+    uint nrow = tid / num_blocks_per_row;
+    uint ib   = tid - nrow * num_blocks_per_row;
+    const uint step_rows = gl_WorkGroupSize.x / num_blocks_per_row;
+    const uint step_rem  = gl_WorkGroupSize.x - step_rows * num_blocks_per_row;
+
+    for (uint idx = tid; idx < total_blocks; idx += gl_WorkGroupSize.x) {
+        const block_tq1_58 blk = data_a[a_offset + (first_row + nrow) * row_stride + ib];
+        const FLOAT_TYPE d = FLOAT_TYPE(tq1_58_scale(blk));
+        uint limbs[13];
+        [[unroll]] for (uint k = 0u; k < 13u; ++k) {
+            limbs[k] = tq1_58_limb(blk, k);
+        }
+        FLOAT_TYPE col_sum[NUM_COLS];
+        [[unroll]] for (uint jcol = 0u; jcol < NUM_COLS; ++jcol) {
+            col_sum[jcol] = FLOAT_TYPE(0);
+        }
+        for (uint chunk = 0u; chunk < 16u; ++chunk) {
+            uint rem = 0u;
+            for (int k = limb_count[chunk] - 1; k >= 0; --k) {
+                const uint cur_hi = rem;
+                const uint cur_lo = limbs[k];
+                uint q = tq1_58_mulhi(cur_hi, cur_lo);
+                uint prod_hi, prod_lo;
+                umulExtended(q, 43046721u, prod_hi, prod_lo);
+                const uint borrow = cur_lo < prod_lo ? 1u : 0u;
+                uint r_lo = cur_lo - prod_lo;
+                const uint r_hi = cur_hi - prod_hi - borrow;
+                if (r_hi != 0u || r_lo >= 43046721u) {
+                    r_lo -= 43046721u;
+                    q += 1u;
                 }
-                const uint e0 = ib * QUANT_K + chunk * 16u;
-                [[unroll]] for (uint q = 0u; q < 4u; ++q) {
-                    // Exact floor(rem / 81) for all rem < 3^16: ceil(2^32 / 81) = 53024288.
-                    uint next_rem, lo;
-                    umulExtended(rem, 53024288u, next_rem, lo);
-                    const uint digit = rem - 81u * next_rem;
-                    rem = next_rem;
-                    const vec4 c = vec4(unpack8(tq1_58_lut[digit])) - 1.0;
-                    [[unroll]] for (uint jcol = 0u; jcol < NUM_COLS; ++jcol) {
-                        const uint b_vec = (jcol * p.batch_stride_b + b_offset + e0) / 4u + q;
-                        const vec4 y = load_b_vec4(b_vec);
-                        col_sum[jcol] += FLOAT_TYPE(dot(c, y));
-                    }
+                limbs[k] = q;
+                rem = r_lo;
+            }
+            const uint e0 = ib * QUANT_K + chunk * 16u;
+            [[unroll]] for (uint q = 0u; q < 4u; ++q) {
+                // Exact floor(rem / 81) for all rem < 3^16: ceil(2^32 / 81) = 53024288.
+                uint next_rem, lo;
+                umulExtended(rem, 53024288u, next_rem, lo);
+                const uint digit = rem - 81u * next_rem;
+                rem = next_rem;
+                const vec4 c = vec4(unpack8(tq1_58_lut[digit])) - 1.0;
+                [[unroll]] for (uint jcol = 0u; jcol < NUM_COLS; ++jcol) {
+                    const uint b_vec = (jcol * p.batch_stride_b + b_offset + e0) / 4u + q;
+                    const vec4 y = load_b_vec4(b_vec);
+                    col_sum[jcol] += FLOAT_TYPE(dot(c, y));
                 }
             }
-            [[unroll]] for (uint jcol = 0u; jcol < NUM_COLS; ++jcol) {
-                temp[jcol][nrow] += d * col_sum[jcol];
+        }
+        [[unroll]] for (uint jcol = 0u; jcol < NUM_COLS; ++jcol) {
+            const FLOAT_TYPE val = d * col_sum[jcol];
+            [[unroll]] for (uint r = 0u; r < NUM_ROWS; ++r) {
+                if (r == nrow) {
+                    temp[jcol][r] += val;
+                }
             }
+        }
+        nrow += step_rows;
+        ib += step_rem;
+        if (ib >= num_blocks_per_row) {
+            ib -= num_blocks_per_row;
+            nrow += 1u;
         }
     }
 

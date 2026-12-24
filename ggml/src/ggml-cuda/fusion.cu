@@ -252,6 +252,9 @@ static bool ggml_cuda_mul_mat_q_fusion_matches(const ggml_tensor * up, const ggm
             (y->type != GGML_TYPE_F32 && y->type != GGML_TYPE_BF16)) {
         return false;
     }
+    if (fusion_type != x_up->type && (!ggml_is_contiguous(x_up) || !gate->src[0] || !ggml_is_contiguous(gate->src[0]))) {
+        return false;
+    }
 
     // The fused kernel is only compiled for weights whose rows fill whole tiles (no fallback).
     if (ggml_cuda_mmq_needs_fallback(x_up->ne[1])) {
@@ -2195,17 +2198,21 @@ static int ggml_cuda_try_fuse_mul_mat_pair(ggml_backend_cuda_context * cuda_ctx,
         return 0;
     }
     if (a->src[0]->type != GGML_TYPE_Q4_1 || b->src[0]->type != GGML_TYPE_Q4_1 ||
+        (a->src[1]->type != GGML_TYPE_F32 && a->src[1]->type != GGML_TYPE_BF16) ||
+        (a->type != GGML_TYPE_F32 && a->type != GGML_TYPE_BF16) ||
         !ggml_are_same_shape(a->src[0], b->src[0]) || !ggml_are_same_shape(a, b) ||
         a->type != b->type || a->ne[1] != 1 || a->ne[2] != 1 || a->ne[3] != 1 ||
+        a->src[0]->ne[2] != 1 || a->src[0]->ne[3] != 1 ||
+        a->src[1]->ne[2] != 1 || a->src[1]->ne[3] != 1 ||
         !ggml_is_contiguous(a->src[0]) || !ggml_is_contiguous(b->src[0]) ||
-        !ggml_is_contiguous(a) || !ggml_is_contiguous(b) ||
+        !ggml_is_contiguous(a->src[1]) || !ggml_is_contiguous(a) || !ggml_is_contiguous(b) ||
         a->src[0]->nb[1] != b->src[0]->nb[1] || a->src[0]->nb[2] != b->src[0]->nb[2] || a->src[0]->nb[3] != b->src[0]->nb[3] ||
         ggml_get_src_scale(a, 0) || ggml_get_src_scale(b, 0)) {
         return 0;
     }
 
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
-    if (!GGML_CUDA_CC_IS_RDNA3_5(cc) ||
+    if (!(GGML_CUDA_CC_IS_RDNA3_5(cc) || GGML_CUDA_CC_IS_RDNA4_M(cc)) ||
         !ggml_cuda_should_use_mmvq(GGML_TYPE_Q4_1, cc, a->ne[1]) ||
         ggml_cuda_should_use_mmq_few(a->src[0], a->src[1], nullptr, a, cc)) {
         return 0;

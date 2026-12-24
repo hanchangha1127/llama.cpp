@@ -531,6 +531,63 @@ static void convert_unary_cont_cuda(const void * vx, dst_t * y, const int64_t k,
 }
 
 template<typename dst_t>
+static __global__ void dequantize_block_tq1_58(const void * __restrict__ vx, dst_t * __restrict__ yy, const int64_t nb) {
+    const int64_t ib = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (ib >= nb) {
+        return;
+    }
+
+    const block_tq1_58 * blk = (const block_tq1_58 *) vx + ib;
+    const float d = blk->d;
+    dst_t * y = yy + ib * QK_TQ1_58;
+
+    uint32_t limbs[13];
+#pragma unroll
+    for (int k = 0; k < 13; ++k) {
+        const uint8_t * p = blk->qs + 4*k;
+        uint32_t val = (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16);
+        if (k < 12) {
+            val |= (uint32_t)p[3] << 24;
+        }
+        limbs[k] = val;
+    }
+
+    const uint32_t M = 43046721u;
+    const unsigned long long R = 428528437130ULL;
+    const int limb_count[16] = {13, 12, 12, 11, 10, 9, 8, 8, 7, 6, 5, 4, 4, 3, 2, 1};
+
+    for (int j = 0; j < 16; ++j) {
+        uint32_t rem = 0;
+        for (int k = limb_count[j] - 1; k >= 0; --k) {
+            const unsigned long long cur = ((unsigned long long)rem << 32) | limbs[k];
+            unsigned long long q = __umul64hi(cur, R);
+            unsigned long long r = cur - q * (unsigned long long)M;
+            if (r >= M) {
+                r -= M;
+                ++q;
+            }
+            limbs[k] = (uint32_t)q;
+            rem = (uint32_t)r;
+        }
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            const uint32_t q = __umulhi(rem, 0x55555556u);
+            const uint32_t c = rem - 3u * q;
+            rem = q;
+            y[16*j + i] = ggml_cuda_cast<dst_t>(d * (float)((int)c - 1));
+        }
+    }
+}
+
+template<typename dst_t>
+static void dequantize_row_tq1_58_cuda(const void * vx, dst_t * y, const int64_t k, cudaStream_t stream) {
+    const int64_t nb = k / QK_TQ1_58;
+    const int threads = 256;
+    const int64_t blocks = (nb + threads - 1) / threads;
+    dequantize_block_tq1_58<<<blocks, threads, 0, stream>>>(vx, y, nb);
+}
+
+template<typename dst_t>
 static __global__ void dequantize_block_fp4(const void * __restrict__ vx, dst_t * __restrict__ yy, int nb64) {
     const int64_t i = blockIdx.x;
     const int64_t tid = threadIdx.x;
@@ -569,7 +626,7 @@ to_bf16_cuda_t ggml_get_to_bf16_cuda(ggml_type type) {
         case GGML_TYPE_TQ1_0:
             return dequantize_block_cont_cuda<QK_K, QR_TQ1_0, dequantize_tq1_0>;
         case GGML_TYPE_TQ1_58:
-            return dequantize_block_cont_cuda<QK_TQ1_58, 1, dequantize_tq1_58>;
+            return dequantize_row_tq1_58_cuda;
         case GGML_TYPE_TQ2_0:
             return dequantize_block_cont_cuda<QK_K, QR_TQ2_0, dequantize_tq2_0>;
         case GGML_TYPE_Q4_0:
@@ -636,7 +693,7 @@ to_fp16_cuda_t ggml_get_to_fp16_cuda(ggml_type type) {
         case GGML_TYPE_TQ1_0:
             return dequantize_block_cont_cuda<QK_K, QR_TQ1_0, dequantize_tq1_0>;
         case GGML_TYPE_TQ1_58:
-            return dequantize_block_cont_cuda<QK_TQ1_58, 1, dequantize_tq1_58>;
+            return dequantize_row_tq1_58_cuda;
         case GGML_TYPE_TQ2_0:
             return dequantize_block_cont_cuda<QK_K, QR_TQ2_0, dequantize_tq2_0>;
         case GGML_TYPE_Q4_0:
@@ -706,7 +763,7 @@ to_fp32_cuda_t ggml_get_to_fp32_cuda(ggml_type type) {
         case GGML_TYPE_TQ1_0:
             return dequantize_block_cont_cuda<QK_K, QR_TQ1_0, dequantize_tq1_0>;
         case GGML_TYPE_TQ1_58:
-            return dequantize_block_cont_cuda<QK_TQ1_58, 1, dequantize_tq1_58>;
+            return dequantize_row_tq1_58_cuda;
         case GGML_TYPE_TQ2_0:
             return dequantize_block_cont_cuda<QK_K, QR_TQ2_0, dequantize_tq2_0>;
         case GGML_TYPE_Q4_0:

@@ -18,6 +18,7 @@ on:
       - 'ggml/src/ggml-quants.c'
       - 'ggml/src/ggml-backend.cpp'
       - 'tests/test-backend-ops/**'
+      - 'tools/calib-dump/**'
   pull_request:
     types: [opened, synchronize, reopened]
     paths:
@@ -33,6 +34,7 @@ on:
       - 'ggml/src/ggml-quants.c'
       - 'ggml/src/ggml-backend.cpp'
       - 'tests/test-backend-ops/**'
+      - 'tools/calib-dump/**'
 
 permissions:
   contents: read
@@ -66,8 +68,12 @@ jobs:
         run: cmake --build build --target test-quantize-fns llama-quantize test-backend-ops -j 4
       - name: C quantization tests
         run: ./build/bin/test-quantize-fns -v
-      - name: CPU TQ1_58 backend op tests
-        run: ./build/bin/test-backend-ops test -o MUL_MAT -p type_a=tq1_58 -b CPU
+      - name: CPU TQ1_58 and FP4 backend op tests
+        run: |
+          ./build/bin/test-backend-ops test -o MUL_MAT -p type_a=tq1_58 -b CPU
+          ./build/bin/test-backend-ops test -o SET_ROWS -p type_dst=fp4 -b CPU
+          ./build/bin/test-backend-ops test -o CPY -p "type_src=fp4|type_dst=fp4" -b CPU
+          ./build/bin/test-backend-ops test -o FLASH_ATTN_EXT -p type_K=fp4 -b CPU
       - name: Python and repacker tests
         env:
           PYTHONPATH: ${{ github.workspace }}/gguf-py

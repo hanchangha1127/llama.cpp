@@ -1309,6 +1309,35 @@ f16vec4 dequantFuncIQ4_XS_v(const in decodeBufIQ4_XS bl, const in uint blockCoor
 }
 #endif
 
+layout(buffer_reference, std430, buffer_reference_align = 2) buffer decodeBufFP4 {
+   readonly block_fp4 block;
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 2) buffer decodeBufFP4_packed16 {
+   readonly block_fp4_packed16 block;
+};
+
+float16_t dequantFuncFP4(const in decodeBufFP4 bl, const in uint blockCoords[2], const in uint coordInBlock[2])
+{
+    const float16_t d = bl.block.d;
+    const uint idx = coordInBlock[1];
+    const uint qb = uint(bl.block.qs[idx >> 1u]);
+    const uint c = (idx & 1u) == 0u ? (qb & 0xFu) : (qb >> 4u);
+    return float16_t(float(d) * fp4_e2m1_val(c));
+}
+
+f16vec4 dequantFuncFP4_v(const in decodeBufFP4 bl, const in uint blockCoords[2], const in uint coordInBlock[2])
+{
+    decodeBufFP4_packed16 bl16 = decodeBufFP4_packed16(bl);
+    const float d = float(bl.block.d);
+    const uint q16 = uint(bl16.block.qs[coordInBlock[1] >> 2u]);
+    return f16vec4(
+        d * fp4_e2m1_val(q16 & 0xFu),
+        d * fp4_e2m1_val((q16 >> 4u) & 0xFu),
+        d * fp4_e2m1_val((q16 >> 8u) & 0xFu),
+        d * fp4_e2m1_val((q16 >> 12u) & 0xFu));
+}
+
 #if defined(DATA_A_IQ4_NL)
 layout(buffer_reference, std430, buffer_reference_align = 2) buffer decodeBufIQ4_NL {
    readonly block_iq4_nl block;

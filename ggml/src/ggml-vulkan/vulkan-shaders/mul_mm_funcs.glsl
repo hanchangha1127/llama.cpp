@@ -684,18 +684,28 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
     } else if (MmTypeA == GGML_TYPE_TQ1_0) {
         const uint idx = pos_a + col * p.stride_a / mm_load_vec_a() + row;
 
-        const uint ib  = idx / 128;                        // 2 values per idx
-        const uint iqs = (idx % 128) * 2;                  // elem 0,2,4..254
+        const uint ib  = idx >> 7u;                        // 2 values per idx
+        const uint iqs = (idx & 127u) << 1u;               // elem 0,2,4..254 (always even)
 
-        const float d = float(a_tq1_0.data[ib].d);
-        vec2 v;
-        for (uint kk = 0u; kk < 2u; ++kk) {
-            const uint e = iqs + kk;
-            const uint bidx = tq1_0_byte_of(e);
-            const uint qbyte = uint(bidx < 48u ? a_tq1_0.data[ib].qs[bidx]
-                                               : a_tq1_0.data[ib].qh[bidx - 48u]);
-            v[kk] = d * (float(tq1_0_trit(qbyte, tq1_0_digit_of(e))) - 1.0);
+        const float d = float(a_tq1_0_p16.data[ib].d);
+        uint q16;
+        uint digit;
+        if (iqs < 160u) {
+            q16   = uint(a_tq1_0_p16.data[ib].qs[(iqs & 31u) >> 1u]);
+            digit = iqs >> 5u;
+        } else if (iqs < 240u) {
+            const uint rem = iqs - 160u;
+            q16   = uint(a_tq1_0_p16.data[ib].qs[16u + ((rem & 15u) >> 1u)]);
+            digit = rem >> 4u;
+        } else {
+            const uint rem = iqs - 240u;
+            q16   = uint(a_tq1_0_p16.data[ib].qh[(rem & 3u) >> 1u]);
+            digit = rem >> 2u;
         }
+        const uint pow3 = tq1_0_pow3(digit);
+        const uint t0 = ((((q16 & 0xFFu) * pow3) & 255u) * 3u) >> 8;
+        const uint t1 = ((((q16 >> 8u)   * pow3) & 255u) * 3u) >> 8;
+        const vec2 v = d * (vec2(float(t0), float(t1)) - 1.0);
 
         const uint k_pair = row * mm_load_vec_a() / 2;
         store_a(col, k_pair, FLOAT_TYPEV2(v.xy));

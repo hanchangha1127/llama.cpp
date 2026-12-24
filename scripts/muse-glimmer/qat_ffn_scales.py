@@ -36,9 +36,9 @@ def load_imatrix(path):
 
 def load_proj_gpu(shards, layer, mod, s=None):
     prefix = f"model.language_model.layers.{layer}.mlp.{mod}"
-    packed = torch.from_numpy(shards.get(prefix + ".weight_packed", np.uint8)).cuda()
-    scale = torch.from_numpy(shards.get(prefix + ".weight_scale", np.float16)).cuda().float()
-    offset = torch.from_numpy(shards.get(prefix + ".weight_offset", np.float16)).cuda().float()
+    packed = torch.from_numpy(np.array(shards.get(prefix + ".weight_packed", np.uint8), copy=True)).cuda()
+    scale = torch.from_numpy(np.array(shards.get(prefix + ".weight_scale", np.float16), copy=True)).cuda().float()
+    offset = torch.from_numpy(np.array(shards.get(prefix + ".weight_offset", np.float16), copy=True)).cuda().float()
     N, K2 = packed.shape
     K = K2 * 2
     G = scale.shape[1]
@@ -71,44 +71,80 @@ def load_proj_gpu(shards, layer, mod, s=None):
     return t, a16.contiguous(), w
 
 
+class _TernaryScaleBF16STE(torch.autograd.Function):
+    """Fused ternary STE + FP16 scale STE returning a BF16 [N, G*256] weight matrix.
+
+    Mathematically identical to:
+        T = clamp(round(trit_float), -1, 1) + (trit_float - trit_float.detach())
+        a = exp(log_alpha).half().float() + (exp(log_alpha) - exp(log_alpha).detach())
+        W = (T * a[..., None]).reshape(N, G*256).to(bfloat16)
+    while avoiding multiple full-matrix FP32 temporaries and saving int8 trits for backward.
+    """
+
+    @staticmethod
+    def forward(ctx, trit_src, log_alpha, mask):
+        a_f32 = torch.exp(log_alpha)
+        a_f16 = a_f32.half().float()
+        if ctx.needs_input_grad[0]:
+            tq = trit_src.round().clamp_(-1.0, 1.0)
+            if mask is not None:
+                tq.mul_(mask)
+            tq_i8 = tq.to(torch.int8)
+            w_bf16 = (tq * a_f16[..., None]).to(torch.bfloat16)
+        else:
+            tq_i8 = trit_src if trit_src.dtype == torch.int8 else trit_src.to(torch.int8)
+            w_bf16 = (tq_i8.to(torch.float32) * a_f16[..., None]).to(torch.bfloat16)
+        ctx.save_for_backward(tq_i8, a_f32, a_f16, mask)
+        return w_bf16.reshape(w_bf16.shape[0], -1)
+
+    @staticmethod
+    def backward(ctx, grad_w_bf16):
+        tq_i8, a_f32, a_f16, mask = ctx.saved_tensors
+        N, G, B = tq_i8.shape
+        gw = grad_w_bf16.view(N, G, B).float()
+        grad_log_alpha = (gw * tq_i8).sum(dim=-1) * a_f32
+        grad_trit = None
+        if ctx.needs_input_grad[0]:
+            grad_trit = gw.mul_(a_f16[..., None])
+            if mask is not None:
+                grad_trit.mul_(mask)
+        return grad_trit, grad_log_alpha, None
+
+
 class LayerFFN(torch.nn.Module):
-    def __init__(self, params, trit_ste=False):
+    def __init__(self, params, trit_ste=False, trit_freeze_zeros=False):
         super().__init__()
+        self.trit_freeze_zeros = trit_freeze_zeros
         self.log_alpha = torch.nn.ParameterDict()
         self.trit_float = torch.nn.ParameterDict() if trit_ste else None
+        self.trit_mask = {}
         for mod, (T, a, w) in params.items():
+            t_i8 = T.round().to(torch.int8).contiguous()
+            self.register_buffer("T_" + mod, t_i8)
             if trit_ste:
-                self.register_buffer("T_" + mod, T.round().to(torch.int8))
                 # Initialize continuous latent weights from w / alpha (clamped to [-3, 3]) so
                 # weights near the +/-0.5 quantization boundaries adapt first while high-confidence
                 # weights remain anchored, avoiding the overfitting of integer-initialized sign steps.
                 inv = torch.where(a > 0, 1.0 / a, torch.zeros_like(a))
                 latent = torch.clamp(w * inv[..., None], -3.0, 3.0)
+                mask = (t_i8 != 0) if trit_freeze_zeros else None
+                if mask is not None:
+                    latent = torch.where(mask, latent, torch.zeros_like(latent))
                 self.trit_float[mod] = torch.nn.Parameter(latent.float().contiguous())
-            else:
-                self.register_buffer("T_" + mod, T)
+                self.trit_mask[mod] = mask
             self.log_alpha[mod] = torch.nn.Parameter(torch.log(a.clamp_min(1e-8)).contiguous())
 
-    def weights(self, mod):
+    def weights_bf16(self, mod):
         if self.trit_float is not None:
-            Tf = self.trit_float[mod]
-            Tq = torch.clamp(torch.round(Tf), -1.0, 1.0)
-            T = Tq + (Tf - Tf.detach())
-        else:
-            T = getattr(self, "T_" + mod)
-        a_f32 = torch.exp(self.log_alpha[mod])
-        a_f16 = a_f32.half().float()
-        a = a_f16 + (a_f32 - a_f32.detach())
-        N, G, _ = T.shape
-        return (T * a[..., None]).reshape(N, G * 256)
+            return _TernaryScaleBF16STE.apply(self.trit_float[mod], self.log_alpha[mod], self.trit_mask[mod])
+        return _TernaryScaleBF16STE.apply(getattr(self, "T_" + mod), self.log_alpha[mod], None)
 
     def forward(self, x):
-        def mm(a, w):
-            return (a.to(torch.bfloat16) @ w.to(torch.bfloat16).T).float()
-        g = mm(x, self.weights("gate_proj"))
-        u = mm(x, self.weights("up_proj"))
-        h = F.silu(g) * u
-        return mm(h, self.weights("down_proj"))
+        x_bf16 = x if x.dtype == torch.bfloat16 else x.to(torch.bfloat16)
+        g = F.linear(x_bf16, self.weights_bf16("gate_proj"))
+        u = F.linear(x_bf16, self.weights_bf16("up_proj"))
+        h = F.silu(g.float()) * u.float()
+        return F.linear(h.to(torch.bfloat16), self.weights_bf16("down_proj")).float()
 
 
 def eval_mse(net, x, y, params=None, alpha_override=None):
@@ -143,9 +179,9 @@ def write_projection(files, name, T, alpha16):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--src-text", required=True)
-    ap.add_argument("--src-vl", required=True)
+    ap.add_argument("--src-vl", default=None, help="optional VL GGUF source (omit for text-only output)")
     ap.add_argument("--out-text", required=True)
-    ap.add_argument("--out-vl", required=True)
+    ap.add_argument("--out-vl", default=None, help="optional VL GGUF output (required if --src-vl is set)")
     ap.add_argument("--imatrix", required=True)
     ap.add_argument("--calib-dir", default=os.path.join(WORK_DIR, "calib_official"))
     ap.add_argument("--steps", type=int, default=30)
@@ -167,23 +203,28 @@ def main():
     args = ap.parse_args()
     if args.auto_recompute_trits:
         args.recompute_trits = True
+    if bool(args.src_vl) != bool(args.out_vl) and not (args.skip_copy and args.out_vl):
+        ap.error("--src-vl and --out-vl must be specified together (unless --skip-copy with --out-vl)")
 
     l0, l1 = [int(x) for x in args.layers.split("-")]
     torch.cuda.set_device(0)
     imatrix = load_imatrix(args.imatrix)
 
+    out_paths = [args.out_text] + ([args.out_vl] if args.out_vl else [])
+    copy_pairs = [(args.src_text, args.out_text)] + ([(args.src_vl, args.out_vl)] if args.src_vl and args.out_vl else [])
+
     t0 = time.time()
     if not args.skip_copy:
-        for path in (args.out_text, args.out_vl):
-            if os.path.exists(path):
-                os.remove(path)
-        print(f"copying GGUFs ...", flush=True)
-        shutil.copyfile(args.src_text, args.out_text)
-        shutil.copyfile(args.src_vl, args.out_vl)
+        print(f"copying GGUF(s) ...", flush=True)
+        for src, dst in copy_pairs:
+            os.makedirs(os.path.dirname(os.path.abspath(dst)), exist_ok=True)
+            if os.path.exists(dst):
+                os.remove(dst)
+            shutil.copyfile(src, dst)
         print(f"copied in {time.time()-t0:.1f}s", flush=True)
 
     files = {}
-    for path in (args.out_text, args.out_vl):
+    for path in out_paths:
         with open(path, "rb") as f:
             hdr = q.parse_gguf_header(f.read(16 * 1024 * 1024))
         for inf in hdr["infos"]:
@@ -191,6 +232,8 @@ def main():
                 files.setdefault(inf["name"], []).append((path, hdr["data_start"] + inf["offset"]))
 
     shards = q.Shards()
+    init_vas, final_vas = [], []
+    total_flips, total_trits = 0, 0
     for layer in range(l0, l1 + 1):
         tl = time.time()
         params = {}
@@ -204,16 +247,15 @@ def main():
         ntr = args.train_tokens
         if ntr <= 0 or ntr >= len(x_all):
             raise ValueError(f"train-tokens ({ntr}) must be in (0, {len(x_all)})")
-        x_tr = torch.from_numpy(x_all[:ntr].copy()).cuda()
+        x_tr = torch.from_numpy(x_all[:ntr].copy()).cuda().to(torch.bfloat16)
         y_tr = torch.from_numpy(y_all[:ntr].copy()).cuda()
-        x_va = torch.from_numpy(x_all[ntr:].copy()).cuda()
+        x_va = torch.from_numpy(x_all[ntr:].copy()).cuda().to(torch.bfloat16)
         y_va = torch.from_numpy(y_all[ntr:].copy()).cuda()
-        net = LayerFFN(params, trit_ste=args.trit_ste).cuda()
+        net = LayerFFN(params, trit_ste=args.trit_ste, trit_freeze_zeros=args.trit_freeze_zeros).cuda()
         if args.trit_ste:
             for mod in params:
                 T, a, w = params[mod]
                 params[mod] = (T.round().to(torch.int8), a, w)
-        init_tr = eval_mse(net, x_tr, y_tr)
         init_va = eval_mse(net, x_va, y_va)
         param_groups = [{"params": list(net.log_alpha.parameters()), "lr": args.lr}]
         if args.trit_ste:
@@ -227,30 +269,34 @@ def main():
             pred = net(x_tr)
             loss = ((pred - y_tr) ** 2).mean()
             loss.backward()
-            if args.trit_ste and args.trit_freeze_zeros:
-                with torch.no_grad():
-                    for mod, p in net.trit_float.items():
-                        if p.grad is not None:
-                            p.grad.mul_((getattr(net, "T_" + mod) != 0).to(p.grad.dtype))
             if args.grad_clip > 0.0:
                 torch.nn.utils.clip_grad_norm_(net.parameters(), args.grad_clip)
             opt.step()
             if args.trit_ste:
                 with torch.no_grad():
-                    for p in net.trit_float.values():
+                    for mod, p in net.trit_float.items():
                         p.clamp_(-3.0, 3.0)
+                        if args.trit_freeze_zeros and net.trit_mask[mod] is not None:
+                            p.mul_(net.trit_mask[mod])
             if scheduler is not None:
                 scheduler.step()
-        final_tr = eval_mse(net, x_tr, y_tr)
         final_va = eval_mse(net, x_va, y_va)
 
         learned_params = {}
         out_params = {}
+        layer_flips = 0
+        layer_trits = 0
         for mod in ("gate_proj", "up_proj", "down_proj"):
-            T, _, w = params[mod]
+            T0, _, w = params[mod]
             a16 = torch.exp(net.log_alpha[mod]).detach().half().float()
             if args.trit_ste:
                 T = torch.clamp(torch.round(net.trit_float[mod].detach()), -1.0, 1.0)
+                if args.trit_freeze_zeros and net.trit_mask[mod] is not None:
+                    T.mul_(net.trit_mask[mod])
+                layer_flips += int((T.to(torch.int8) != getattr(net, "T_" + mod)).sum().item())
+                layer_trits += T.numel()
+            else:
+                T = T0
             learned_params[mod] = (T, a16, w)
             if args.recompute_trits:
                 inv = torch.where(a16 > 0, 1.0 / a16, torch.zeros_like(a16))
@@ -259,28 +305,34 @@ def main():
             out_params[mod] = (T, a16, w)
         use_recomputed = args.recompute_trits
         if args.recompute_trits:
-            rt = eval_mse(net, x_tr, y_tr, params=out_params)
             rv = eval_mse(net, x_va, y_va, params=out_params)
             if args.auto_recompute_trits and rv[1] >= final_va[1]:
                 use_recomputed = False
-                rt, rv = final_tr, final_va
+                rv = final_va
                 out_params = learned_params
         else:
-            rt, rv = final_tr, final_va
+            rv = final_va
 
         for mod in ("gate_proj", "up_proj", "down_proj"):
             key = f"blk.{layer}.ffn_{ {'gate_proj':'gate','up_proj':'up','down_proj':'down'}[mod] }.weight"
             write_projection(files, key, out_params[mod][0], out_params[mod][1])
+        init_vas.append(init_va[1])
+        final_vas.append(rv[1])
+        total_flips += layer_flips
+        total_trits += layer_trits
+        flip_msg = f" flips={100.0 * layer_flips / layer_trits:.2f}%" if args.trit_ste and layer_trits else ""
         print(
             f"layer {layer:2d}: val rel {init_va[1]:.4f} -> {final_va[1]:.4f}"
             + (f" (recomputed {rv[1]:.4f}, used={use_recomputed})" if args.recompute_trits else "")
+            + flip_msg
             + f"  {time.time()-tl:.1f}s",
             flush=True,
         )
-        del params, out_params, net, x_tr, y_tr, x_va, y_va, x_all, y_all
+        del params, learned_params, out_params, net, x_tr, y_tr, x_va, y_va, x_all, y_all
         torch.cuda.empty_cache()
     shards.close()
-    print(f"all done in {time.time()-t0:.1f}s", flush=True)
+    flip_sum = f", total_flips={100.0 * total_flips / total_trits:.2f}%" if args.trit_ste and total_trits else ""
+    print(f"all done in {time.time()-t0:.1f}s (mean val rel {np.mean(init_vas):.4f} -> {np.mean(final_vas):.4f}{flip_sum})", flush=True)
 
 
 if __name__ == "__main__":

@@ -677,6 +677,26 @@ vec2 get_dm(uint ib, uint a_offset) {
 }
 #endif
 
+#if defined(DATA_A_FP4)
+vec2 dequantize(uint ib, uint iqs, uint a_offset) {
+    const uint qb = uint(data_a[a_offset + ib].qs[iqs >> 1u]);
+    return vec2(fp4_e2m1_val(qb & 0xFu), fp4_e2m1_val(qb >> 4u));
+}
+vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
+    const uint b = iqs >> 1u;
+    const uint q0 = uint(data_a[a_offset + ib].qs[b]);
+    const uint q1 = uint(data_a[a_offset + ib].qs[b + 1u]);
+    return vec4(
+        fp4_e2m1_val(q0 & 0xFu),
+        fp4_e2m1_val(q0 >> 4u),
+        fp4_e2m1_val(q1 & 0xFu),
+        fp4_e2m1_val(q1 >> 4u));
+}
+vec2 get_dm(uint ib, uint a_offset) {
+    return vec2(float(data_a[a_offset + ib].d), 0.0);
+}
+#endif
+
 #if defined(DATA_A_TQ2_0)
 vec2 dequantize(uint ib, uint iqs, uint a_offset) {
     // elem e -> byte qs[(e/128)*32 + e%32], bits 2*((e%128)/32); w = q - 1 (d applied via get_dm)

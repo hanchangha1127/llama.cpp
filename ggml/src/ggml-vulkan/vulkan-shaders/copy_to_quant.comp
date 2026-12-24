@@ -65,6 +65,67 @@ void quantize(uint dst_idx, uint src_idx)
 }
 #endif
 
+#if defined(DATA_A_FP4)
+uint fp32_to_fp16_rte_nonneg(float x) {
+    const uint u = floatBitsToUint(x) & 0x7FFFFFFFu;
+    const uint exp = u >> 23;
+    const uint mant = u & 0x7FFFFFu;
+    if (exp >= 143u) {
+        return (exp == 255u && mant != 0u) ? 0x7E00u : 0x7C00u;
+    }
+    if (exp >= 113u) {
+        const uint round_bias = 0x0FFFu + ((mant >> 13) & 1u);
+        return ((exp - 112u) << 10) + ((mant + round_bias) >> 13);
+    }
+    if (exp < 102u) {
+        return 0u;
+    }
+    const uint shift = 126u - exp;
+    const uint sig = 0x800000u | mant;
+    uint h = sig >> shift;
+    const uint half_lsb = 1u << (shift - 1u);
+    const uint rem = sig & ((1u << shift) - 1u);
+    if (rem > half_lsb || (rem == half_lsb && (h & 1u) != 0u)) {
+        h += 1u;
+    }
+    return h;
+}
+
+uint quantize_fp4_code(float v) {
+    const float a = abs(v);
+    uint code = 0u;
+    if (a > 0.25) code = 1u;
+    if (a > 0.75) code = 2u;
+    if (a > 1.25) code = 3u;
+    if (a > 1.75) code = 4u;
+    if (a > 2.5)  code = 5u;
+    if (a > 3.5)  code = 6u;
+    if (a > 5.0)  code = 7u;
+    if (v < 0.0)  code |= 8u;
+    return code;
+}
+
+void quantize(uint dst_idx, uint src_idx)
+{
+    float amax = 0.0;
+    [[unroll]] for (int j = 0; j < QUANT_K_FP4; ++j) {
+        amax = max(amax, abs(S_TO_FLOAT(data_s[src_idx + j])));
+    }
+
+    precise const float d_raw = amax / 6.0;
+    const float d = unpackHalf2x16(fp32_to_fp16_rte_nonneg(d_raw)).x;
+    precise const float id = (d > 0.0) ? 1.0 / d : 0.0;
+
+    data_q[dst_idx].d = float16_t(d);
+
+    [[unroll]] for (int j = 0; j < QUANT_K_FP4 / 2; ++j) {
+        const uint q0 = quantize_fp4_code(S_TO_FLOAT(data_s[src_idx + 2 * j + 0]) * id);
+        const uint q1 = quantize_fp4_code(S_TO_FLOAT(data_s[src_idx + 2 * j + 1]) * id);
+        data_q[dst_idx].qs[j] = uint8_t(q0 | (q1 << 4));
+    }
+}
+#endif
+
 #if defined(DATA_A_Q4_1)
 void quantize(uint dst_idx, uint src_idx)
 {

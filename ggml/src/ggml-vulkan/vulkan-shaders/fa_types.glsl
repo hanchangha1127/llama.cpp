@@ -14,7 +14,8 @@
     (ty) == GGML_TYPE_Q5_0   ? uint(QUANT_K_Q5_0) : \
     (ty) == GGML_TYPE_Q5_1   ? uint(QUANT_K_Q5_1) : \
     (ty) == GGML_TYPE_Q8_0   ? uint(QUANT_K_Q8_0) : \
-    (ty) == GGML_TYPE_IQ4_NL ? uint(QUANT_K_IQ4_NL) : 1u)
+    (ty) == GGML_TYPE_IQ4_NL ? uint(QUANT_K_IQ4_NL) : \
+    (ty) == GGML_TYPE_FP4    ? uint(QUANT_K_FP4) : 1u)
 
 // QUANT_R_MMQ for FA-eligible K types. Q4_*/Q5_* store two nibbles per byte
 // (R==2); Q8_0 stores one byte per element (R==1). Used to derive the number

@@ -1,0 +1,100 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : enable
+
+#include "types.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+struct block_tq1_0_raw {
+    uint8_t qs[48];
+    uint8_t qh[4];
+    uint8_t d0;
+    uint8_t d1;
+};
+
+layout(push_constant) uniform parameter {
+    uint n_blocks;
+} p;
+
+layout(binding = 0) readonly buffer A { block_tq1_58 data_a[]; };
+layout(binding = 1) writeonly buffer D { block_tq1_0_raw data_d[]; };
+
+void main() {
+    const int limb_count[16] = int[16](13, 12, 12, 11, 10, 9, 8, 8, 7, 6, 5, 4, 4, 3, 2, 1);
+    const uint stride = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+
+    for (uint ib = gl_GlobalInvocationID.x; ib < p.n_blocks; ib += stride) {
+        const block_tq1_58 blk = data_a[ib];
+        uint limbs[13];
+        [[unroll]] for (uint k = 0u; k < 13u; ++k) {
+            limbs[k] = tq1_58_limb(blk, k);
+        }
+
+        uint q_lo[32];
+        uint q_hi[16];
+        uint q_h[4];
+        [[unroll]] for (uint m = 0u; m < 32u; ++m) { q_lo[m] = 0u; }
+        [[unroll]] for (uint m = 0u; m < 16u; ++m) { q_hi[m] = 0u; }
+        [[unroll]] for (uint m = 0u; m < 4u;  ++m) { q_h[m]  = 0u; }
+
+        for (uint j = 0u; j < 16u; ++j) {
+            uint rem = 0u;
+            for (int k = limb_count[j] - 1; k >= 0; --k) {
+                const uint cur_hi = rem;
+                const uint cur_lo = limbs[k];
+                uint q = tq1_58_mulhi(cur_hi, cur_lo);
+                uint prod_hi, prod_lo;
+                umulExtended(q, 43046721u, prod_hi, prod_lo);
+                const uint borrow = cur_lo < prod_lo ? 1u : 0u;
+                uint r_lo = cur_lo - prod_lo;
+                const uint r_hi = cur_hi - prod_hi - borrow;
+                if (r_hi != 0u || r_lo >= 43046721u) {
+                    r_lo -= 43046721u;
+                    q += 1u;
+                }
+                limbs[k] = q;
+                rem = r_lo;
+            }
+
+            if (j < 10u) {
+                const uint m_base = (j & 1u) * 16u;
+                [[unroll]] for (uint k = 0u; k < 16u; ++k) {
+                    uint q, lo;
+                    umulExtended(rem, 0x55555556u, q, lo);
+                    const uint c = rem - 3u * q;
+                    rem = q;
+                    q_lo[m_base + k] = q_lo[m_base + k] * 3u + c;
+                }
+            } else if (j < 15u) {
+                [[unroll]] for (uint k = 0u; k < 16u; ++k) {
+                    uint q, lo;
+                    umulExtended(rem, 0x55555556u, q, lo);
+                    const uint c = rem - 3u * q;
+                    rem = q;
+                    q_hi[k] = q_hi[k] * 3u + c;
+                }
+            } else {
+                [[unroll]] for (uint k = 0u; k < 16u; ++k) {
+                    uint q, lo;
+                    umulExtended(rem, 0x55555556u, q, lo);
+                    const uint c = rem - 3u * q;
+                    rem = q;
+                    q_h[k & 3u] = q_h[k & 3u] * 3u + c;
+                }
+            }
+        }
+
+        [[unroll]] for (uint m = 0u; m < 32u; ++m) {
+            data_d[ib].qs[m] = uint8_t((q_lo[m] * 256u + 242u) / 243u);
+        }
+        [[unroll]] for (uint m = 0u; m < 16u; ++m) {
+            data_d[ib].qs[32u + m] = uint8_t((q_hi[m] * 256u + 242u) / 243u);
+        }
+        [[unroll]] for (uint m = 0u; m < 4u; ++m) {
+            data_d[ib].qh[m] = uint8_t((q_h[m] * 3u * 256u + 242u) / 243u);
+        }
+        data_d[ib].d0 = blk.d0;
+        data_d[ib].d1 = blk.d1;
+    }
+}

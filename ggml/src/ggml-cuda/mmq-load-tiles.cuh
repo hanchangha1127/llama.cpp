@@ -152,8 +152,8 @@ template <ggml_type type, int J, bool fallback, bool has_fusion> static __device
         const block_tq1_b81 * bxi = ggml_cuda_mmq_x_row<block_tq1_b81, has_fusion>(x, x_gate, kbx0, i, stride);
         int * row = x_qs + i*sram_stride + dst_offset;
         const uint8_t * qs = bxi->qs + word_off;
-        const uint32_t w = (uint32_t) qs[0] | ((uint32_t) qs[1] << 8) |
-                           ((uint32_t) qs[2] << 16) | ((uint32_t) qs[3] << 24);
+        uint32_t w;
+        memcpy(&w, qs, sizeof(w));
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const uint32_t code = (w >> (word_shift + 7*j)) & 0x7Fu;

@@ -138,6 +138,33 @@ struct block_q4_0_packed16
 #define DATA_A_QUANT_LEGACY
 #endif
 
+#define QUANT_K_FP4 64
+#define QUANT_R_FP4 1
+
+struct block_fp4
+{
+    float16_t d;
+    uint8_t qs[QUANT_K_FP4 / 2];
+};
+struct block_fp4_packed16
+{
+    float16_t d;
+    uint16_t qs[QUANT_K_FP4 / 4];
+};
+
+float fp4_e2m1_val(const uint c) {
+    const uint mag = (0xC8643210u >> (4u * (c & 7u))) & 0xFu;
+    const float f = float(mag) * 0.5;
+    return (c & 8u) != 0u ? -f : f;
+}
+
+#if defined(DATA_A_FP4)
+#define QUANT_K QUANT_K_FP4
+#define QUANT_R QUANT_R_FP4
+#define A_TYPE block_fp4
+#define A_TYPE_PACKED16 block_fp4_packed16
+#endif
+
 #define QUANT_K_Q4_1 32
 #define QUANT_R_Q4_1 2
 
@@ -375,6 +402,13 @@ struct block_tq1_0
     float16_t d;
 };
 
+struct block_tq1_0_packed16
+{
+    uint16_t qs[(QUANT_K_TQ1_0 - 4 * QUANT_K_TQ1_0 / 64) / 5 / 2];
+    uint16_t qh[QUANT_K_TQ1_0 / 64 / 2];
+    float16_t d;
+};
+
 // Element e in [0,255] -> its packed byte (0..47 qs, 48..51 qh) and digit.
 uint tq1_0_byte_of(uint e) {
     return e < 160u ? (e % 32u)
@@ -386,17 +420,21 @@ uint tq1_0_digit_of(uint e) {
          : e < 240u ? ((e - 160u) / 16u)
          : ((e - 240u) / 4u);
 }
+uint tq1_0_pow3(uint t) {
+    const uint POW3_PACKED = (1u << 28) | (3u << 21) | (9u << 14) | (27u << 7) | 81u;
+    return (POW3_PACKED >> (7u * (4u - t))) & 0x7Fu;
+}
 // The 8-bit truncation below is part of the format, not an optimisation:
 // the C reference does `uint8_t q = qs[..] * pow3[n]`.
 uint tq1_0_trit(uint qbyte, uint t) {
-    const uint POW3_PACKED = (1u << 28) | (3u << 21) | (9u << 14) | (27u << 7) | 81u;
-    return ((((qbyte * ((POW3_PACKED >> (7u * (4u - t))) & 0x7Fu)) & 255u) * 3u) >> 8);
+    return ((((qbyte * tq1_0_pow3(t)) & 255u) * 3u) >> 8);
 }
 
 #if defined(DATA_A_TQ1_0)
 #define QUANT_K QUANT_K_TQ1_0
 #define QUANT_R 1
 #define A_TYPE block_tq1_0
+#define A_TYPE_PACKED16 block_tq1_0_packed16
 #define DATA_A_QUANT_K
 #endif
 

@@ -64,8 +64,9 @@ static __device__ void quantize_f32_fp4_block(const float * __restrict__ x, bloc
     }
 
     const float d = amax / 6.0f;
-    const float id = d > 0.0f ? 1.0f/d : 0.0f;
-    y->d = d;
+    y->d = __float2half(d);
+    const float df = __half2float(y->d);
+    const float id = df > 0.0f ? 1.0f/df : 0.0f;
 
     for (int j = 0; j < QK_FP4/2; ++j) {
         const uint8_t q0 = quantize_fp4_code_dev(x[2*j + 0] * id);

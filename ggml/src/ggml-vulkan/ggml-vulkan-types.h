@@ -987,6 +987,7 @@ struct vk_device_struct {
 
     vk_pipeline pipeline_dequant[GGML_TYPE_COUNT];
     vk_pipeline pipeline_dequant_transpose[GGML_TYPE_COUNT]; // fused dequant+transpose for FA quant-KV
+    vk_pipeline pipeline_tq1_58_to_tq1_0;
     vk_pipeline pipeline_fa_kv_rows_copy;
     vk_mat_vec_input_pipelines pipeline_dequant_mul_mat_vec_f32_bf16[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
     vk_mat_vec_pipelines pipeline_dequant_mul_mat_vec_f16[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
@@ -1215,6 +1216,26 @@ struct vk_device_struct {
     vk_buffer sync_staging;
 
     vk_buffer iq_grid_buf;
+
+    struct vk_tq1_58_shadow_key {
+        const vk_buffer_struct * buf;
+        size_t offset;
+        size_t size;
+
+        bool operator<(const vk_tq1_58_shadow_key & o) const {
+            if (buf != o.buf) return buf < o.buf;
+            if (offset != o.offset) return offset < o.offset;
+            return size < o.size;
+        }
+    };
+    struct vk_tq1_58_shadow_entry {
+        vk_buffer buf;
+        size_t nbytes = 0;
+        bool populated = false;
+    };
+    std::mutex tq1_58_shadow_mutex;
+    std::map<vk_tq1_58_shadow_key, std::shared_ptr<vk_tq1_58_shadow_entry>> tq1_58_shadow_cache;
+    bool disable_tq1_58_shadow {false};
 
     ggml_backend_buffer_type buffer_type;
 

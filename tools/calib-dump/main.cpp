@@ -5,12 +5,15 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 struct dump_state {
     std::string outdir;
+    std::unordered_set<std::string> seen;
     int n_chunks = 0;
     int n_tokens = 0;
 };
@@ -35,7 +38,8 @@ static bool eval_cb(struct ggml_tensor * t, bool ask, void * user_data) {
     std::vector<uint8_t> buf(nbytes);
     ggml_backend_tensor_get(t, buf.data(), 0, nbytes);
     const std::string path = st->outdir + "/" + t->name + ".bin";
-    std::ofstream f(path, std::ios::binary | std::ios::app);
+    const bool first_write = st->seen.insert(t->name).second;
+    std::ofstream f(path, std::ios::binary | (first_write ? std::ios::trunc : std::ios::app));
     if (!f) {
         std::fprintf(stderr, "failed to open %s\n", path.c_str());
         return false;
@@ -68,6 +72,13 @@ int main(int argc, char ** argv) {
         usage(argv[0]); return 1;
     }
 
+    std::error_code ec;
+    std::filesystem::create_directories(outdir, ec);
+    if (ec) {
+        std::fprintf(stderr, "cannot create output dir %s: %s\n", outdir.c_str(), ec.message().c_str());
+        return 1;
+    }
+
     std::ifstream tf(text_path, std::ios::binary);
     if (!tf) { std::fprintf(stderr, "cannot read %s\n", text_path.c_str()); return 1; }
     std::string text((std::istreambuf_iterator<char>(tf)), std::istreambuf_iterator<char>());
@@ -78,7 +89,7 @@ int main(int argc, char ** argv) {
     llama_model * model = llama_model_load_from_file(model_path.c_str(), mp);
     if (!model) { std::fprintf(stderr, "failed to load model\n"); return 1; }
 
-    dump_state st{outdir, 0, 0};
+    dump_state st{outdir, {}, 0, 0};
     llama_context_params cp = llama_context_default_params();
     cp.n_ctx = n_ctx;
     cp.n_batch = n_ctx;

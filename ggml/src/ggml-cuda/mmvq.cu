@@ -2146,25 +2146,37 @@ const void * ggml_cuda_tq1_get_shadow_b81(const ggml_tensor * tensor, cudaStream
     return dst;
 }
 
-static __device__ __forceinline__ uint64_t tq1_b81_load7(const uint8_t * p) {
-    uint32_t lo;
-    uint32_t hi;
+static __device__ __forceinline__ void tq1_b81_load7_u32(const uint8_t * p, uint32_t & lo, uint32_t & hi) {
     memcpy(&lo, p, sizeof(lo));
     memcpy(&hi, p + 3, sizeof(hi));
-    return ((uint64_t) lo | ((uint64_t) hi << 24)) & 0x00FFFFFFFFFFFFFFULL;
+}
+
+template <int k>
+static __device__ __forceinline__ uint32_t tq1_b81_code(const uint32_t lo, const uint32_t hi) {
+    if constexpr (k < 4) {
+        return (lo >> (7 * k)) & 0x7Fu;
+    } else if constexpr (k < 7) {
+        return (hi >> (7 * (k - 4) + 4)) & 0x7Fu;
+    } else {
+        return hi >> 25;
+    }
 }
 
 static __device__ __forceinline__ float vec_dot_tq1_b81_q8_1(
         const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int kbx, const int iqs, const uint32_t * lut) {
     const block_tq1_b81 * bq = (const block_tq1_b81 *) vbq + kbx;
-    const uint64_t bits = tq1_b81_load7(bq->qs + 7*iqs);
+    uint32_t lo, hi;
+    tq1_b81_load7_u32(bq->qs + 7*iqs, lo, hi);
     const block_q8_1 * q8 = bq8_1 + iqs;
     int sumi = 0;
-#pragma unroll
-    for (int k = 0; k < 8; ++k) {
-        const uint32_t code = (uint32_t) ((bits >> (7*k)) & 0x7F);
-        sumi = ggml_cuda_dp4a((int) lut[code], get_int_b4(q8->qs, k), sumi);
-    }
+    sumi = ggml_cuda_dp4a((int) lut[tq1_b81_code<0>(lo, hi)], get_int_b4(q8->qs, 0), sumi);
+    sumi = ggml_cuda_dp4a((int) lut[tq1_b81_code<1>(lo, hi)], get_int_b4(q8->qs, 1), sumi);
+    sumi = ggml_cuda_dp4a((int) lut[tq1_b81_code<2>(lo, hi)], get_int_b4(q8->qs, 2), sumi);
+    sumi = ggml_cuda_dp4a((int) lut[tq1_b81_code<3>(lo, hi)], get_int_b4(q8->qs, 3), sumi);
+    sumi = ggml_cuda_dp4a((int) lut[tq1_b81_code<4>(lo, hi)], get_int_b4(q8->qs, 4), sumi);
+    sumi = ggml_cuda_dp4a((int) lut[tq1_b81_code<5>(lo, hi)], get_int_b4(q8->qs, 5), sumi);
+    sumi = ggml_cuda_dp4a((int) lut[tq1_b81_code<6>(lo, hi)], get_int_b4(q8->qs, 6), sumi);
+    sumi = ggml_cuda_dp4a((int) lut[tq1_b81_code<7>(lo, hi)], get_int_b4(q8->qs, 7), sumi);
     return (float) bq->d * __low2float(q8->ds) * (float) sumi;
 }
 
@@ -2173,19 +2185,36 @@ static __device__ __forceinline__ void vec_dot_tq1_b81_q8_1_2weights(
         const int kbx0, const int kbx1, const int iqs, const uint32_t * lut, float & out0, float & out1) {
     const block_tq1_b81 * bq0 = (const block_tq1_b81 *) vbq0 + kbx0;
     const block_tq1_b81 * bq1 = (const block_tq1_b81 *) vbq1 + kbx1;
-    const uint64_t bits0 = tq1_b81_load7(bq0->qs + 7*iqs);
-    const uint64_t bits1 = tq1_b81_load7(bq1->qs + 7*iqs);
+    uint32_t lo0, hi0, lo1, hi1;
+    tq1_b81_load7_u32(bq0->qs + 7*iqs, lo0, hi0);
+    tq1_b81_load7_u32(bq1->qs + 7*iqs, lo1, hi1);
     const block_q8_1 * q8 = bq8_1 + iqs;
     int sum0 = 0;
     int sum1 = 0;
-#pragma unroll
-    for (int k = 0; k < 8; ++k) {
-        const int u = get_int_b4(q8->qs, k);
-        const uint32_t code0 = (uint32_t) ((bits0 >> (7*k)) & 0x7F);
-        const uint32_t code1 = (uint32_t) ((bits1 >> (7*k)) & 0x7F);
-        sum0 = ggml_cuda_dp4a((int) lut[code0], u, sum0);
-        sum1 = ggml_cuda_dp4a((int) lut[code1], u, sum1);
-    }
+    const int u0 = get_int_b4(q8->qs, 0);
+    sum0 = ggml_cuda_dp4a((int) lut[tq1_b81_code<0>(lo0, hi0)], u0, sum0);
+    sum1 = ggml_cuda_dp4a((int) lut[tq1_b81_code<0>(lo1, hi1)], u0, sum1);
+    const int u1 = get_int_b4(q8->qs, 1);
+    sum0 = ggml_cuda_dp4a((int) lut[tq1_b81_code<1>(lo0, hi0)], u1, sum0);
+    sum1 = ggml_cuda_dp4a((int) lut[tq1_b81_code<1>(lo1, hi1)], u1, sum1);
+    const int u2 = get_int_b4(q8->qs, 2);
+    sum0 = ggml_cuda_dp4a((int) lut[tq1_b81_code<2>(lo0, hi0)], u2, sum0);
+    sum1 = ggml_cuda_dp4a((int) lut[tq1_b81_code<2>(lo1, hi1)], u2, sum1);
+    const int u3 = get_int_b4(q8->qs, 3);
+    sum0 = ggml_cuda_dp4a((int) lut[tq1_b81_code<3>(lo0, hi0)], u3, sum0);
+    sum1 = ggml_cuda_dp4a((int) lut[tq1_b81_code<3>(lo1, hi1)], u3, sum1);
+    const int u4 = get_int_b4(q8->qs, 4);
+    sum0 = ggml_cuda_dp4a((int) lut[tq1_b81_code<4>(lo0, hi0)], u4, sum0);
+    sum1 = ggml_cuda_dp4a((int) lut[tq1_b81_code<4>(lo1, hi1)], u4, sum1);
+    const int u5 = get_int_b4(q8->qs, 5);
+    sum0 = ggml_cuda_dp4a((int) lut[tq1_b81_code<5>(lo0, hi0)], u5, sum0);
+    sum1 = ggml_cuda_dp4a((int) lut[tq1_b81_code<5>(lo1, hi1)], u5, sum1);
+    const int u6 = get_int_b4(q8->qs, 6);
+    sum0 = ggml_cuda_dp4a((int) lut[tq1_b81_code<6>(lo0, hi0)], u6, sum0);
+    sum1 = ggml_cuda_dp4a((int) lut[tq1_b81_code<6>(lo1, hi1)], u6, sum1);
+    const int u7 = get_int_b4(q8->qs, 7);
+    sum0 = ggml_cuda_dp4a((int) lut[tq1_b81_code<7>(lo0, hi0)], u7, sum0);
+    sum1 = ggml_cuda_dp4a((int) lut[tq1_b81_code<7>(lo1, hi1)], u7, sum1);
     const float d8 = __low2float(q8->ds);
     out0 = (float) bq0->d * d8 * (float) sum0;
     out1 = (float) bq1->d * d8 * (float) sum1;
@@ -2194,14 +2223,18 @@ static __device__ __forceinline__ void vec_dot_tq1_b81_q8_1_2weights(
 static __device__ __forceinline__ float vec_dot_tq1_b81_q8_1_generic(
         const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
     const block_tq1_b81 * bq = (const block_tq1_b81 *) vbq + kbx;
-    const uint64_t bits = tq1_b81_load7(bq->qs + 7*iqs);
+    uint32_t lo, hi;
+    tq1_b81_load7_u32(bq->qs + 7*iqs, lo, hi);
     const block_q8_1 * q8 = bq8_1 + iqs;
     int sumi = 0;
-#pragma unroll
-    for (int k = 0; k < 8; ++k) {
-        const uint32_t code = (uint32_t) ((bits >> (7*k)) & 0x7F);
-        sumi = ggml_cuda_dp4a((int) tq1_b81_lut_value(code), get_int_b4(q8->qs, k), sumi);
-    }
+    sumi = ggml_cuda_dp4a((int) k_tq1_b81_lut[tq1_b81_code<0>(lo, hi)], get_int_b4(q8->qs, 0), sumi);
+    sumi = ggml_cuda_dp4a((int) k_tq1_b81_lut[tq1_b81_code<1>(lo, hi)], get_int_b4(q8->qs, 1), sumi);
+    sumi = ggml_cuda_dp4a((int) k_tq1_b81_lut[tq1_b81_code<2>(lo, hi)], get_int_b4(q8->qs, 2), sumi);
+    sumi = ggml_cuda_dp4a((int) k_tq1_b81_lut[tq1_b81_code<3>(lo, hi)], get_int_b4(q8->qs, 3), sumi);
+    sumi = ggml_cuda_dp4a((int) k_tq1_b81_lut[tq1_b81_code<4>(lo, hi)], get_int_b4(q8->qs, 4), sumi);
+    sumi = ggml_cuda_dp4a((int) k_tq1_b81_lut[tq1_b81_code<5>(lo, hi)], get_int_b4(q8->qs, 5), sumi);
+    sumi = ggml_cuda_dp4a((int) k_tq1_b81_lut[tq1_b81_code<6>(lo, hi)], get_int_b4(q8->qs, 6), sumi);
+    sumi = ggml_cuda_dp4a((int) k_tq1_b81_lut[tq1_b81_code<7>(lo, hi)], get_int_b4(q8->qs, 7), sumi);
     return (float) bq->d * __low2float(q8->ds) * (float) sumi;
 }
 
@@ -2377,19 +2410,8 @@ void ggml_cuda_mul_mat_vec_q_2out(
 
     cudaStream_t stream = ctx.stream();
 
-    const int64_t ne10 = src1->ne[0];
-    const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
-    const void * src1_q8_1_d = ggml_cuda_convert_lookup(ctx, src1, GGML_TYPE_Q8_1);
     ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool());
-    if (src1_q8_1_d == nullptr) {
-        const size_t ts_src1 = ggml_type_size(src1->type);
-        const int64_t s11 = src1->nb[1] / ts_src1;
-        const int64_t s12 = src1->nb[2] / ts_src1;
-        const int64_t s13 = src1->nb[3] / ts_src1;
-        src1_q8_1.alloc(ne10_padded * sizeof(block_q8_1) / QK8_1);
-        quantize_row_q8_1_cuda(src1->data, src1->type, src1_q8_1.get(), ne10, s11, s12, s13, ne10_padded, 1, 1, 1, stream);
-        src1_q8_1_d = src1_q8_1.get();
-    }
+    const void * src1_q8_1_d = mmvq_get_src1_q8_1(ctx, src1, src1_q8_1, stream);
 
     const int64_t ts_src0 = ggml_type_size(src0_a->type);
     const int64_t stride_row_x = src0_a->nb[1] / ts_src0;
@@ -2481,7 +2503,12 @@ void ggml_cuda_mul_mat_vec_q(
     }
 
     const ggml_type shadow_type = ggml_cuda_tq1_shadow_type(src0->type, cc);
-    const bool src0_uses_shadow = shadow_type != src0->type && ggml_is_contiguous(src0);
+    const bool all_weights_contig = ggml_is_contiguous(src0) &&
+        (!fusion || (
+            (!fusion->gate || ggml_is_contiguous(fusion->gate)) &&
+            (!fusion->shared_up || ggml_is_contiguous(fusion->shared_up)) &&
+            (!fusion->shared_gate || ggml_is_contiguous(fusion->shared_gate))));
+    const bool src0_uses_shadow = shadow_type != src0->type && all_weights_contig;
     const ggml_type type_x = src0_uses_shadow ? shadow_type : src0->type;
     const void * src0_data = src0_uses_shadow
         ? (shadow_type == GGML_CUDA_TYPE_TQ1_B81
@@ -2492,13 +2519,11 @@ void ggml_cuda_mul_mat_vec_q(
         if (t == nullptr) {
             return nullptr;
         }
-        if (ggml_is_contiguous(t)) {
-            const ggml_type st = ggml_cuda_tq1_shadow_type(t->type, cc);
-            if (st != t->type) {
-                return st == GGML_CUDA_TYPE_TQ1_B81
-                    ? ggml_cuda_tq1_get_shadow_b81(t, stream)
-                    : ggml_cuda_tq1_get_shadow_tq2_0(t, stream);
-            }
+        if (src0_uses_shadow) {
+            GGML_ASSERT(t->type == src0->type && ggml_is_contiguous(t));
+            return shadow_type == GGML_CUDA_TYPE_TQ1_B81
+                ? ggml_cuda_tq1_get_shadow_b81(t, stream)
+                : ggml_cuda_tq1_get_shadow_tq2_0(t, stream);
         }
         return t->data;
     };
