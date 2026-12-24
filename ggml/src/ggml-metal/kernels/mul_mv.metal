@@ -3648,46 +3648,75 @@ void kernel_mul_mv_tq1_58_f32_impl(
     const uint64_t offset1 = r1*args.nb11 + i12*args.nb12 + i13*args.nb13;
     device const float * y = (device const float *) (src1 + offset1);
 
+    const int nrows = min(nr0, max(0, args.ne01 - first_row));
     device const block_tq1_58 * ax[nr0];
     for (int row = 0; row < nr0; ++row) {
-        const uint64_t offset0 = (first_row + row)*args.nb01 + (i12/FC_mul_mv_r2)*args.nb02 + (i13/FC_mul_mv_r3)*args.nb03;
+        const int r = min(first_row + row, args.ne01 - 1);
+        const uint64_t offset0 = (uint64_t) r*args.nb01 + (i12/FC_mul_mv_r2)*args.nb02 + (i13/FC_mul_mv_r3)*args.nb03;
         ax[row] = (device const block_tq1_58 *) ((device char *) src0 + offset0);
     }
 
     float sumf[nr0] = {0.f};
 
     const int lane = tiisg & 31;
-    const bool active = lane < 16;
+    const int limb_count[16] = {13, 12, 12, 11, 10, 9, 8, 8, 7, 6, 5, 4, 4, 3, 2, 1};
 
-    for (int ib = 0; ib < nb; ++ib) {
+    // Each SIMD lane owns whole 256-weight blocks (strided by 32) and decodes all 16 chunks
+    // sequentially in a single pass, using 100% of SIMD lanes with zero redundant limb division.
+    for (int ib = lane; ib < nb; ib += 32) {
         device const float * yb = y + ib*QK_TQ1_58;
-        float yl[16];
-        if (active) {
-            for (int k = 0; k < 16; ++k) {
-                yl[k] = yb[16*lane + k];
-            }
-        }
-        for (int row = 0; row < nr0; ++row) {
+        for (int row = 0; row < nrows; ++row) {
             device const block_tq1_58 * xb = &ax[row][ib];
-            float s = 0.f;
-            if (active) {
-                const uint codes = tq1_58_chunk_codes(xb, (uint) lane);
-                const float d = float(xb->d);
-                for (int k = 0; k < 16; ++k) {
-                    const uint code = (codes >> (2*k)) & 3u;
-                    s += (float(code) - 1.0f) * yl[k];
+            device const uint8_t * qs = xb->qs;
+            uint limbs[13];
+            for (int k = 0; k < 13; ++k) {
+                const int b = 4 * k;
+                uint v = (uint) qs[b] | ((uint) qs[b + 1] << 8);
+                if (b + 2 < 51) {
+                    v |= (uint) qs[b + 2] << 16;
                 }
-                s *= d;
+                if (b + 3 < 51) {
+                    v |= (uint) qs[b + 3] << 24;
+                }
+                limbs[k] = v;
             }
-            sumf[row] += s;
+            float s = 0.f;
+            for (uint chunk = 0; chunk < 16; ++chunk) {
+                uint rem = 0;
+                for (int k = limb_count[chunk] - 1; k >= 0; --k) {
+                    const uint cur_hi = rem;
+                    const uint cur_lo = limbs[k];
+                    uint q = tq1_58_mulhi(cur_hi, cur_lo);
+                    const uint64_t prod = (uint64_t) q * 43046721u;
+                    const uint prod_hi = (uint) (prod >> 32);
+                    const uint prod_lo = (uint) prod;
+                    const uint borrow = cur_lo < prod_lo ? 1u : 0u;
+                    uint r_lo = cur_lo - prod_lo;
+                    const uint r_hi = cur_hi - prod_hi - borrow;
+                    if (r_hi != 0u || r_lo >= 43046721u) {
+                        r_lo -= 43046721u;
+                        q += 1u;
+                    }
+                    limbs[k] = q;
+                    rem = r_lo;
+                }
+                device const float * yc = yb + chunk * 16;
+                for (uint k = 0; k < 16; ++k) {
+                    const uint q = (uint) (((uint64_t) rem * 0x55555556ull) >> 32);
+                    const uint c = rem - 3u * q;
+                    rem = q;
+                    s += (float(c) - 1.0f) * yc[k];
+                }
+            }
+            sumf[row] += float(xb->d) * s;
         }
     }
 
     device float * dst_f32 = (device float *) dst + (uint64_t)im*args.ne0*args.ne1 + (uint64_t)r1*args.ne0;
 
-    for (int row = 0; row < nr0; ++row) {
+    for (int row = 0; row < nrows; ++row) {
         const float tot = simd_sum(sumf[row]);
-        if (tiisg == 0 && first_row + row < args.ne01) {
+        if (tiisg == 0) {
             dst_f32[first_row + row] = tot;
         }
     }

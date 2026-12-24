@@ -136,13 +136,6 @@ static __global__ void flash_attn_ext_vec(
     __shared__ float  KQ[ne_KQ > ne_combine ? ne_KQ : ne_combine];
 #endif // V_DOT2_F32_F16_AVAILABLE
 
-    if constexpr (type_K == GGML_TYPE_FP4 || type_V == GGML_TYPE_FP4) {
-        if (threadIdx.y == 0 && threadIdx.x < 16) {
-            kfp4_shared_lut[threadIdx.x] = fp4_to_half_bits_fast(threadIdx.x);
-        }
-        __syncthreads();
-    }
-
     float KQ_max[ncols];
     float KQ_sum[ncols];
 #pragma unroll

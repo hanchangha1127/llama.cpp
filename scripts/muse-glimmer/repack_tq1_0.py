@@ -13,6 +13,7 @@ standard TQ1_0 type. Use --to tq1_58 for the reverse conversion.
 """
 
 import argparse
+import atexit
 import concurrent.futures
 import importlib.util
 import os
@@ -183,10 +184,21 @@ _worker_fi = None
 _worker_fo = None
 
 
+def _close_worker():
+    global _worker_fi, _worker_fo
+    if _worker_fi is not None:
+        _worker_fi.close()
+        _worker_fi = None
+    if _worker_fo is not None:
+        _worker_fo.close()
+        _worker_fo = None
+
+
 def _init_worker(src, dst):
     global _worker_fi, _worker_fo
     _worker_fi = open(src, "rb")
     _worker_fo = open(dst, "r+b")
+    atexit.register(_close_worker)
 
 
 def _process_tensor(task):

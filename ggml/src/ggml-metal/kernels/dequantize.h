@@ -872,8 +872,9 @@ static inline uint tq1_58_chunk_codes(device const block_tq1_58 * xb, const uint
     }
     uint packed = 0;
     for (uint i = 0; i < 16; ++i) {
-        const uint c = rem % 3u;
-        rem /= 3u;
+        const uint q = (uint) (((uint64_t) rem * 0x55555556ull) >> 32);
+        const uint c = rem - 3u * q;
+        rem = q;
         packed |= c << (2u * i);
     }
     return packed;

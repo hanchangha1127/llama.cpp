@@ -225,7 +225,7 @@ shared FLOAT_TYPEV2 buf_a[BM * SHMEM_STRIDE];
 shared FLOAT_TYPEV2 buf_b[BN * SHMEM_STRIDE];
 
 #ifdef MULMAT_QUANT
-shared uint tq1_58_shm_chunks[BM * 2];
+shared uint tq1_58_shm_chunks[BM * 16u];
 shared float tq1_58_shm_scale[BM];
 #endif
 
@@ -413,19 +413,43 @@ void main() {
 #endif
 
     for (uint block = start_k; block < end_k; block += BK) {
-#if defined(DATA_A_TQ1_58) && defined(MULMAT_QUANT)
-        for (uint m = gl_LocalInvocationID.x; m < BM; m += gl_WorkGroupSize.x) {
-            const uint pair_idx = pos_a + m * (p.stride_a >> 1u);
-            const uint ib = pair_idx / 128u;
-            const uint chunk0 = (pair_idx % 128u) >> 3u;
-            const block_tq1_58 blk = a_tq1_58.data[ib];
-            uint codes0, codes1;
-            tq1_58_chunk_pair_codes(blk, chunk0, codes0, codes1);
-            tq1_58_shm_chunks[m * 2u + 0u] = codes0;
-            tq1_58_shm_chunks[m * 2u + 1u] = codes1;
-            tq1_58_shm_scale[m] = tq1_58_scale(blk);
+#ifdef MULMAT_QUANT
+        if (MmTypeA == GGML_TYPE_TQ1_58 && (block == start_k || ((block & 255u) == 0u))) {
+            const int limb_count[16] = int[16](13, 12, 12, 11, 10, 9, 8, 8, 7, 6, 5, 4, 4, 3, 2, 1);
+            for (uint m = gl_LocalInvocationID.x; m < BM; m += gl_WorkGroupSize.x) {
+                if (ir * BM + m < p.M) {
+                    const uint pair_idx = pos_a + m * (p.stride_a >> 1u);
+                    const uint ib = pair_idx / 128u;
+                    const block_tq1_58 blk = a_tq1_58.data[ib];
+                    uint limbs[13];
+                    [[unroll]] for (uint k = 0u; k < 13u; ++k) {
+                        limbs[k] = tq1_58_limb(blk, k);
+                    }
+                    for (uint j = 0u; j < 16u; ++j) {
+                        uint rem = 0u;
+                        for (int k = limb_count[j] - 1; k >= 0; --k) {
+                            const uint cur_hi = rem;
+                            const uint cur_lo = limbs[k];
+                            uint q = tq1_58_mulhi(cur_hi, cur_lo);
+                            uint prod_hi, prod_lo;
+                            umulExtended(q, 43046721u, prod_hi, prod_lo);
+                            const uint borrow = cur_lo < prod_lo ? 1u : 0u;
+                            uint r_lo = cur_lo - prod_lo;
+                            const uint r_hi = cur_hi - prod_hi - borrow;
+                            if (r_hi != 0u || r_lo >= 43046721u) {
+                                r_lo -= 43046721u;
+                                q += 1u;
+                            }
+                            limbs[k] = q;
+                            rem = r_lo;
+                        }
+                        tq1_58_shm_chunks[m * 16u + j] = tq1_58_unpack16(rem);
+                    }
+                    tq1_58_shm_scale[m] = tq1_58_scale(blk);
+                }
+            }
+            barrier();
         }
-        barrier();
 #endif
         [[unroll]] for (uint l = 0; l < BM; l += loadstride_a) {
             load_a_to_shmem(pos_a, loadr_a, loadc_a + l, ir * BM + loadc_a + l, block, end_k);

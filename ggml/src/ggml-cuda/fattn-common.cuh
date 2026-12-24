@@ -349,8 +349,6 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oo
     }
 };
 
-static __shared__ uint16_t kfp4_shared_lut[16];
-
 static __device__ __forceinline__ uint16_t fp4_to_half_bits_fast(uint32_t c) {
     const uint32_t m = c & 7u;
     const uint64_t lut = (m < 4u) ? 0x3E003C0038000000ULL : 0x4600440042004000ULL;
@@ -430,8 +428,8 @@ static __device__ __forceinline__ void dequantize_V_fp4(const void * GGML_CUDA_R
 #pragma unroll
         for (int l0 = 0; l0 < ne; l0 += 2) {
             const uint8_t q = q8[l0/2];
-            const half h0 = __ushort_as_half(kfp4_shared_lut[q & 0x0F]);
-            const half h1 = __ushort_as_half(kfp4_shared_lut[q >> 4]);
+            const half h0 = __ushort_as_half(fp4_to_half_bits_fast(q & 0x0F));
+            const half h1 = __ushort_as_half(fp4_to_half_bits_fast(q >> 4));
             ((half2 *) dst)[l0/2] = __hmul2(d, make_half2(h0, h1));
         }
 #else
@@ -443,8 +441,8 @@ static __device__ __forceinline__ void dequantize_V_fp4(const void * GGML_CUDA_R
 #pragma unroll
         for (int l0 = 0; l0 < ne; l0 += 2) {
             const uint8_t q = q8[l0/2];
-            ((float *) dst)[l0 + 0] = d * __half2float(__ushort_as_half(kfp4_shared_lut[q & 0x0F]));
-            ((float *) dst)[l0 + 1] = d * __half2float(__ushort_as_half(kfp4_shared_lut[q >> 4]));
+            ((float *) dst)[l0 + 0] = d * __half2float(__ushort_as_half(fp4_to_half_bits_fast(q & 0x0F)));
+            ((float *) dst)[l0 + 1] = d * __half2float(__ushort_as_half(fp4_to_half_bits_fast(q >> 4)));
         }
     } else {
         static_assert(std::is_same_v<T, void>, "bad type");

@@ -933,13 +933,6 @@ static __global__ void flash_attn_tile(
     __align__(16) float2 VKQ[cpw * ((DVp/2)/warp_size)] = {{0.0f, 0.0f}};
 #endif // FAST_FP16_AVAILABLE
 
-    if constexpr (type_K == GGML_TYPE_FP4 || type_V == GGML_TYPE_FP4) {
-        if (threadIdx.y == 0 && threadIdx.x < 16) {
-            kfp4_shared_lut[threadIdx.x] = fp4_to_half_bits_fast(threadIdx.x);
-        }
-        __syncthreads();
-    }
-
     float KQ_max[cpw];
 #pragma unroll
     for (int j0 = 0; j0 < ncols; j0 += nwarps) {

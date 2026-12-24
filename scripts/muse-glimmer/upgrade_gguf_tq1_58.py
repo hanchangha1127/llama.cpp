@@ -52,7 +52,7 @@ def upgrade(path):
     keys = {e["key"] for e in hdr["kvs"]}
     kvs = []
     for e in hdr["kvs"]:
-        if e["key"] == "muse-glimmer.ffn.header_padding":
+        if e["key"] in ("muse-glimmer.ffn.header_padding", "mg.pad"):
             continue
         if e["key"] == "muse-glimmer.ffn.tensor_layout":
             kvs.append(q.kv_string(e["key"], NEW_LAYOUT))
@@ -85,13 +85,19 @@ def upgrade(path):
     assert ffn_count == 156, ffn_count
 
     header = q.build_header(kvs, infos)
-    if q.align_up(len(header)) != old_data_start:
+    if q.align_up(len(header)) > old_data_start:
+        raise SystemExit(f"new header needs {q.align_up(len(header))} > old data_start {old_data_start}")
+    if q.align_up(len(header)) < old_data_start:
         # Keep the original tensor offsets valid: pad the header with a metadata
         # string so that align_up(header_end, 32) still equals old_data_start.
         pad_key = "muse-glimmer.ffn.header_padding"
         overhead = 20 + len(pad_key)  # key string + type + value string header
-        val_len = old_data_start - 16 - len(header) - overhead
-        assert val_len >= 0, (len(header), old_data_start, overhead)
+        if old_data_start - len(header) < overhead:
+            pad_key = "mg.pad"
+            overhead = 20 + len(pad_key)
+        val_len = old_data_start - len(header) - overhead
+        if val_len < 0:
+            raise SystemExit(f"cannot pad header gap {old_data_start - len(header)}B with overhead {overhead}B")
         kvs.append(q.kv_string(pad_key, "p" * val_len))
         header = q.build_header(kvs, infos)
     assert q.align_up(len(header)) == old_data_start, (len(header), old_data_start)
@@ -118,7 +124,7 @@ def upgrade(path):
     for name, cur in by_name.items():
         if FFN_RE.match(name):
             assert cur["type"] == TQ1_58 and len(cur["dims"]) == 2
-            assert cur["dims"][0] == 256 * (cur["dims"][1] and 1) or True
+            assert cur["dims"][0] > 0 and cur["dims"][0] % 256 == 0 and cur["dims"][1] > 0, (name, cur["dims"])
     sha = sha256_file(path)
     print(f"{os.path.basename(path)}: ffn={ffn_count}, header {len(header)} -> pad {old_data_start}, "
           f"size={old_size}, sha256={sha}, {time.time()-t0:.1f}s")

@@ -30,15 +30,34 @@ def copy_range(src_f, dst_f, src_off, dst_off, nbytes, buf=64 * 1024 * 1024):
         left -= n
 
 
+def parse_layers(spec_str):
+    layers = set()
+    for part in spec_str.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            lo_s, hi_s = part.split("-", 1)
+            lo, hi = int(lo_s), int(hi_s)
+            if hi < lo:
+                raise ValueError(f"invalid layer range: {part}")
+            layers.update(range(lo, hi + 1))
+        else:
+            layers.add(int(part))
+    if not layers:
+        raise ValueError(f"empty layer specification: {spec_str!r}")
+    return layers
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--src", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--which", choices=["down", "gateup", "all"], default="down")
-    ap.add_argument("--layers", default="0-51", help="inclusive layer range to convert")
+    ap.add_argument("--layers", default="0-51", help="comma-separated layer indices or inclusive ranges (e.g. 0-3,48-51)")
     ap.add_argument("--source-dir", default=ROOT)
     args = ap.parse_args()
-    l0, l1 = [int(x) for x in args.layers.split("-")]
+    layer_set = parse_layers(args.layers)
 
     t0 = time.time()
     with open(args.src, "rb") as f:
@@ -56,7 +75,7 @@ def main():
         is_gateup = name.startswith("blk.") and (name.endswith(".ffn_gate.weight") or name.endswith(".ffn_up.weight"))
         is_down = name.startswith("blk.") and name.endswith(".ffn_down.weight")
         layer = int(name.split(".")[1]) if name.startswith("blk.") else -1
-        in_range = l0 <= layer <= l1
+        in_range = layer in layer_set
         use = in_range and ((args.which == "all" and (is_gateup or is_down)) or (args.which == "gateup" and is_gateup) or (args.which == "down" and is_down))
         if use:
             assert n["type"] == q.TQ1_58, (n["name"], n["type"])
@@ -66,7 +85,7 @@ def main():
         else:
             n["nbytes"] = q.nbytes_for(n["dims"], n["type"])
         infos.append(n)
-    expect = {"down": 1, "gateup": 2, "all": 3}[args.which] * (l1 - l0 + 1)
+    expect = {"down": 1, "gateup": 2, "all": 3}[args.which] * len(layer_set)
     assert len(targets) == expect, len(targets)
 
     kv_raws = [e["raw"] for e in hdr["kvs"]]
@@ -85,7 +104,7 @@ def main():
     header = q.build_header(kv_raws, [
         {"name": n["name"], "dims": n["dims"], "type": n["type"], "offset": n["offset"]} for n in infos
     ])
-    assert len(header) == data_start - (data_start - len(header))
+    assert q.align_up(len(header)) == data_start, (len(header), data_start)
 
     shards = q.Shards(args.source_dir)
     with open(args.src, "rb") as sf, open(args.out, "wb") as df:

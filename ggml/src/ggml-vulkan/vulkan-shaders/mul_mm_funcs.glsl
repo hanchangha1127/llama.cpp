@@ -700,8 +700,10 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
         const uint k_pair = row * mm_load_vec_a() / 2;
         store_a(col, k_pair, FLOAT_TYPEV2(v.xy));
     } else if (MmTypeA == GGML_TYPE_TQ1_58) {
-        const uint chunk = tq1_58_shm_chunks[col * 2u + (row >> 3u)];
-        const uint shift = 4u * (row & 7u);
+        const uint idx = pos_a + col * (p.stride_a >> 1u) + row;
+        const uint iqs = idx & 127u;
+        const uint chunk = tq1_58_shm_chunks[col * 16u + (iqs >> 3u)];
+        const uint shift = 4u * (iqs & 7u);
         const float d = tq1_58_shm_scale[col];
 
         const vec2 v = d * (vec2((chunk >> shift) & 3u, (chunk >> (shift + 2u)) & 3u) - 1.0);

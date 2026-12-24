@@ -1,17 +1,20 @@
 // Unit tests for quantization specific functions - quantize, dequantize and dot product
 
 #include "ggml.h"
+#include "ggml-backend.h"
 #include "ggml-cpu.h"
 
 #undef NDEBUG
 #include <assert.h>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <limits>
 #include <math.h>
 #include <stdio.h>
 #include <string>
 #include <cstring>
+#include <thread>
 #include <vector>
 
 #if defined(_MSC_VER)
@@ -599,23 +602,74 @@ static int test_tq1_58_roundtrip(bool verbose) {
 
 static int test_tq1_58_imatrix(bool verbose) {
     const auto * qfns = ggml_get_type_traits(GGML_TYPE_TQ1_58);
-    std::vector<float> x(256, 0.1f);
-    x[0] = 1.0f;
-    std::vector<float> w(256, 0.0f);
+    const int64_t nrow = 4;
+    const int64_t n_per_row = 256;
+    std::vector<float> x((size_t) (nrow * n_per_row), 0.1f);
+    for (int64_t r = 0; r < nrow; ++r) {
+        x[(size_t) (r * n_per_row)] = 1.0f + 0.25f * (float) r;
+    }
+    // imatrix has one importance weight per input column (length n_per_row), shared across all rows.
+    std::vector<float> w((size_t) n_per_row, 0.0f);
     w[0] = 1.0f;
-    std::vector<uint8_t> q0(ggml_row_size(GGML_TYPE_TQ1_58, 256));
+    const size_t row_bytes = ggml_row_size(GGML_TYPE_TQ1_58, n_per_row);
+    std::vector<uint8_t> q0((size_t) nrow * row_bytes);
     std::vector<uint8_t> q1(q0.size());
     ggml_quantize_init(GGML_TYPE_TQ1_58);
-    ggml_quantize_chunk(GGML_TYPE_TQ1_58, x.data(), q0.data(), 0, 1, 256, nullptr);
-    ggml_quantize_chunk(GGML_TYPE_TQ1_58, x.data(), q1.data(), 0, 1, 256, w.data());
-    std::vector<float> y0(256), y1(256);
-    qfns->to_float(q0.data(), y0.data(), 256);
-    qfns->to_float(q1.data(), y1.data(), 256);
-    const bool failed = std::fabs(y1[0] - 1.0f) > 1e-4f || std::fabs(y1[1]) > 1e-4f || std::fabs(y0[1] - 0.1f) > 1e-2f;
+    ggml_quantize_chunk(GGML_TYPE_TQ1_58, x.data(), q0.data(), 0, nrow, n_per_row, nullptr);
+    ggml_quantize_chunk(GGML_TYPE_TQ1_58, x.data(), q1.data(), 0, nrow, n_per_row, w.data());
+    std::vector<float> y0((size_t) (nrow * n_per_row)), y1((size_t) (nrow * n_per_row));
+    qfns->to_float(q0.data(), y0.data(), nrow * n_per_row);
+    qfns->to_float(q1.data(), y1.data(), nrow * n_per_row);
+    bool failed = false;
+    for (int64_t r = 0; r < nrow; ++r) {
+        const float expected = 1.0f + 0.25f * (float) r;
+        const size_t base = (size_t) (r * n_per_row);
+        if (std::fabs(y1[base + 0] - expected) > 1e-3f ||
+            std::fabs(y1[base + 1]) > 1e-4f ||
+            std::fabs(y0[base + 1] - 0.1f) > 1e-2f) {
+            failed = true;
+        }
+    }
     if (failed || verbose) {
-        printf("%5s imatrix weighting:             %s (weighted %f/%f, unweighted %f)\n", ggml_type_name(GGML_TYPE_TQ1_58), RESULT_STR[failed], y1[0], y1[1], y0[1]);
+        printf("%5s imatrix weighting (4 rows):    %s (row3 weighted %f/%f, unweighted %f)\n",
+               ggml_type_name(GGML_TYPE_TQ1_58), RESULT_STR[failed], y1[3*256], y1[3*256 + 1], y0[3*256 + 1]);
     }
     return failed;
+}
+
+static int test_fp4_and_tq1_58_validate(bool verbose) {
+    int num_failed = 0;
+    {
+        std::vector<float> x(256, 0.5f);
+        std::vector<uint8_t> q(ggml_row_size(GGML_TYPE_FP4, 256));
+        ggml_get_type_traits(GGML_TYPE_FP4)->from_float_ref(x.data(), q.data(), 256);
+        const bool ok_valid = ggml_validate_row_data(GGML_TYPE_FP4, q.data(), q.size());
+        // Corrupt the first block's FP16 scale (bytes 0..1) to NaN (0x7E00).
+        q[0] = 0x00;
+        q[1] = 0x7E;
+        const bool ok_nan = !ggml_validate_row_data(GGML_TYPE_FP4, q.data(), q.size());
+        const bool failed = !ok_valid || !ok_nan;
+        num_failed += failed;
+        if (failed || verbose) {
+            printf("%5s validate_row_data:             %s\n", ggml_type_name(GGML_TYPE_FP4), RESULT_STR[failed]);
+        }
+    }
+    {
+        std::vector<float> x(256, 0.5f);
+        std::vector<uint8_t> q(ggml_row_size(GGML_TYPE_TQ1_58, 256));
+        ggml_get_type_traits(GGML_TYPE_TQ1_58)->from_float_ref(x.data(), q.data(), 256);
+        const bool ok_valid = ggml_validate_row_data(GGML_TYPE_TQ1_58, q.data(), q.size());
+        // Corrupt the first block's FP16 scale (bytes 51..52) to NaN (0x7E00).
+        q[51] = 0x00;
+        q[52] = 0x7E;
+        const bool ok_nan = !ggml_validate_row_data(GGML_TYPE_TQ1_58, q.data(), q.size());
+        const bool failed = !ok_valid || !ok_nan;
+        num_failed += failed;
+        if (failed || verbose) {
+            printf("%5s validate_row_data:             %s\n", ggml_type_name(GGML_TYPE_TQ1_58), RESULT_STR[failed]);
+        }
+    }
+    return num_failed;
 }
 
 static int test_tq1_58_cpu_cache(bool verbose) {
@@ -627,6 +681,8 @@ static int test_tq1_58_cpu_cache(bool verbose) {
 
     const int nblocks = 8;
     const int n       = nblocks * 256;
+    const size_t row_bytes = ggml_row_size(GGML_TYPE_TQ1_58, n);
+    const size_t blk_bytes = ggml_type_size(GGML_TYPE_TQ1_58);
     std::vector<float> xa(n), xb(n), yf(n);
     for (int i = 0; i < n; ++i) {
         xa[i] = (i % 3 == 0) ? 0.5f : (i % 3 == 1 ? -0.25f : 0.0f);
@@ -634,13 +690,14 @@ static int test_tq1_58_cpu_cache(bool verbose) {
         yf[i] = 0.01f * (float) ((i % 17) - 8);
     }
 
-    std::vector<uint8_t> qa(ggml_row_size(GGML_TYPE_TQ1_58, n));
-    std::vector<uint8_t> qb(qa.size());
+    std::vector<uint8_t> qa(row_bytes);
+    std::vector<uint8_t> qb(row_bytes);
     std::vector<uint8_t> qy(ggml_row_size(GGML_TYPE_Q8_K, n));
     tq1->from_float(xa.data(), qa.data(), n);
     tq1->from_float(xb.data(), qb.data(), n);
     q8k->from_float(yf.data(), qy.data(), n);
 
+    // 1. Full in-place overwrite (signature change)
     float s_a = 0.0f, s_b = 0.0f, s_ref = 0.0f;
     tq1->vec_dot(n, &s_a, sizeof(float), qa.data(), 0, qy.data(), 0, 1);
     memcpy(qa.data(), qb.data(), qa.size());
@@ -648,7 +705,109 @@ static int test_tq1_58_cpu_cache(bool verbose) {
     tq1->vec_dot(n, &s_ref, sizeof(float), qb.data(), 0, qy.data(), 0, 1);
 
     const float tol = 1e-4f * std::max(1.0f, std::fabs(s_ref));
-    const bool failed = std::fabs(s_b - s_ref) > tol || std::fabs(s_a - s_ref) <= tol;
+    bool failed = std::fabs(s_b - s_ref) > tol || std::fabs(s_a - s_ref) <= tol;
+
+    // 2. Scale-only mutation on block 0 (qs untouched, only fp16 scale d doubled)
+    std::vector<uint8_t> qs_mod = qb;
+    float s_scale_before = 0.0f, s_scale_after = 0.0f;
+    tq1->vec_dot(n, &s_scale_before, sizeof(float), qs_mod.data(), 0, qy.data(), 0, 1);
+    {
+        ggml_fp16_t d16;
+        memcpy(&d16, qs_mod.data() + 51, sizeof(d16));
+        d16 = ggml_fp32_to_fp16(ggml_fp16_to_fp32(d16) * 2.0f);
+        memcpy(qs_mod.data() + 51, &d16, sizeof(d16));
+    }
+    tq1->vec_dot(n, &s_scale_after, sizeof(float), qs_mod.data(), 0, qy.data(), 0, 1);
+    std::vector<uint8_t> qs_mod_copy = qs_mod;
+    float s_scale_ref = 0.0f;
+    tq1->vec_dot(n, &s_scale_ref, sizeof(float), qs_mod_copy.data(), 0, qy.data(), 0, 1);
+    if (std::fabs(s_scale_after - s_scale_ref) > tol || std::fabs(s_scale_after - s_scale_before) <= tol) {
+        failed = true;
+    }
+
+    // 3. Partial-row mutation on an unsampled block (block 1 of 8) via ggml_backend_tensor_set,
+    //    and host from_ptr buffer free invalidation (mmap unload path).
+    {
+        ggml_init_params p = { /*mem_size=*/ 1024 * 1024, /*mem_buffer=*/ nullptr, /*no_alloc=*/ true };
+        ggml_context * ctx = ggml_init(p);
+        ggml_tensor * t = ggml_new_tensor_1d(ctx, GGML_TYPE_TQ1_58, n);
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, ggml_backend_cpu_buffer_type());
+        tq1->from_float(xa.data(), qa.data(), n);
+        ggml_backend_tensor_set(t, qa.data(), 0, row_bytes);
+
+        float s_before = 0.0f, s_after = 0.0f, s_expected = 0.0f;
+        tq1->vec_dot(n, &s_before, sizeof(float), t->data, 0, qy.data(), 0, 1);
+        // Mutate ONLY block 1 (offset > 0, not in {0, 4, 7} sampled blocks) so signature does not change;
+        // interval-overlap invalidation in ggml_backend_tensor_set must evict the cached row.
+        ggml_backend_tensor_set(t, qb.data() + 1 * blk_bytes, 1 * blk_bytes, blk_bytes);
+        tq1->vec_dot(n, &s_after, sizeof(float), t->data, 0, qy.data(), 0, 1);
+        std::vector<uint8_t> q_expected = qa;
+        memcpy(q_expected.data() + 1 * blk_bytes, qb.data() + 1 * blk_bytes, blk_bytes);
+        tq1->vec_dot(n, &s_expected, sizeof(float), q_expected.data(), 0, qy.data(), 0, 1);
+        if (std::fabs(s_after - s_expected) > tol || std::fabs(s_after - s_before) <= tol) {
+            if (verbose) {
+                printf("  partial-row set_tensor invalidation FAILED (before=%f after=%f expected=%f)\n", s_before, s_after, s_expected);
+            }
+            failed = true;
+        }
+        ggml_backend_buffer_free(buf);
+
+        // Verify from_ptr (mmap-style) buffer free also invalidates cached rows on unsampled block 1.
+        alignas(64) std::vector<uint8_t> raw_storage(row_bytes + 64, 0);
+        uintptr_t aligned_addr = ((uintptr_t) raw_storage.data() + 31u) & ~(uintptr_t) 31u;
+        uint8_t * mapped_ptr = (uint8_t *) aligned_addr;
+        memcpy(mapped_ptr, qa.data(), row_bytes);
+        ggml_backend_buffer_t mapped_buf = ggml_backend_cpu_buffer_from_ptr(mapped_ptr, row_bytes);
+        float s_map_before = 0.0f, s_map_after = 0.0f;
+        tq1->vec_dot(n, &s_map_before, sizeof(float), mapped_ptr, 0, qy.data(), 0, 1);
+        ggml_backend_buffer_free(mapped_buf);
+        memcpy(mapped_ptr + 1 * blk_bytes, qb.data() + 1 * blk_bytes, blk_bytes);
+        tq1->vec_dot(n, &s_map_after, sizeof(float), mapped_ptr, 0, qy.data(), 0, 1);
+        if (std::fabs(s_map_after - s_expected) > tol || std::fabs(s_map_after - s_map_before) <= tol) {
+            if (verbose) {
+                printf("  from_ptr free invalidation FAILED (before=%f after=%f expected=%f)\n", s_map_before, s_map_after, s_expected);
+            }
+            failed = true;
+        }
+        ggml_free(ctx);
+    }
+
+    // 4. Multi-threaded stress: concurrent vec_dot readers while another thread repeatedly
+    //    populates and frees a separate host buffer (triggering range invalidation).
+    {
+        std::atomic<bool> stop{false};
+        std::atomic<bool> bad{false};
+        std::vector<std::thread> readers;
+        for (int th = 0; th < 4; ++th) {
+            readers.emplace_back([&]() {
+                while (!stop.load(std::memory_order_relaxed)) {
+                    float val = 0.0f;
+                    tq1->vec_dot(n, &val, sizeof(float), qb.data(), 0, qy.data(), 0, 1);
+                    if (std::fabs(val - s_ref) > tol) {
+                        bad.store(true, std::memory_order_relaxed);
+                    }
+                }
+            });
+        }
+        alignas(64) uint8_t scratch_raw[4096];
+        uintptr_t scratch_addr = ((uintptr_t) scratch_raw + 31u) & ~(uintptr_t) 31u;
+        uint8_t * scratch = (uint8_t *) scratch_addr;
+        memcpy(scratch, qa.data(), row_bytes);
+        for (int iter = 0; iter < 64; ++iter) {
+            ggml_backend_buffer_t tmp_buf = ggml_backend_cpu_buffer_from_ptr(scratch, row_bytes);
+            float tmp_s = 0.0f;
+            tq1->vec_dot(n, &tmp_s, sizeof(float), scratch, 0, qy.data(), 0, 1);
+            ggml_backend_buffer_free(tmp_buf);
+        }
+        stop.store(true, std::memory_order_relaxed);
+        for (auto & th : readers) {
+            th.join();
+        }
+        if (bad.load()) {
+            failed = true;
+        }
+    }
+
     if (failed || verbose) {
         printf("%5s CPU row cache invalidation:    %s (a=%f, b=%f, ref=%f)\n",
                ggml_type_name(GGML_TYPE_TQ1_58), RESULT_STR[failed], s_a, s_b, s_ref);
@@ -683,6 +842,7 @@ int main(int argc, char * argv[]) {
     num_failed += test_ptq1_0_roundtrip(verbose);
     num_failed += test_tq1_58_roundtrip(verbose);
     num_failed += test_tq1_58_imatrix(verbose);
+    num_failed += test_fp4_and_tq1_58_validate(verbose);
     num_failed += test_tq1_58_cpu_cache(verbose);
 
     if (num_failed || verbose) {

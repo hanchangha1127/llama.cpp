@@ -29,8 +29,8 @@ void ggml_cuda_mul_mat_vec_q_2out(ggml_backend_cuda_context & ctx,
 const void * ggml_cuda_tq1_get_shadow_tq2_0(const ggml_tensor * tensor, cudaStream_t stream);
 const void * ggml_cuda_tq1_get_shadow_b81(const ggml_tensor * tensor, cudaStream_t stream);
 
-// Frees cached TQ1 shadow buffers. Call when a device buffer is freed so reused addresses never observe stale shadows.
-void ggml_cuda_tq1_clear_shadow_cache_for_range(const void * base, size_t size);
+// Frees cached TQ1 shadow buffers. Call when a device buffer is freed or mutated so reused addresses never observe stale shadows.
+void ggml_cuda_tq1_clear_shadow_cache_for_range(int device, const void * base, size_t size);
 void ggml_cuda_tq1_clear_shadow_cache_for_device(int device);
 
 void ggml_cuda_op_mul_mat_vec_q(

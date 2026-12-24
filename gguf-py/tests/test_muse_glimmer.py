@@ -53,3 +53,12 @@ def test_repacker_uses_gguf_quant_sizes():
     assert repack.nbytes_for([256], 12) == 144  # Q4_K
     assert repack.nbytes_for([256], 14) == 210  # Q6_K
     assert repack.nbytes_for([32], 8) == 34  # Q8_0
+
+
+def test_convert_ffn_down_parse_layers():
+    conv_path = ROOT / "scripts" / "muse-glimmer" / "convert_ffn_down_q4_1.py"
+    spec = importlib.util.spec_from_file_location("convert_ffn_down_q4_1", conv_path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    assert mod.parse_layers("0-3,10,50-51") == {0, 1, 2, 3, 10, 50, 51}
+    assert mod.parse_layers("5") == {5}

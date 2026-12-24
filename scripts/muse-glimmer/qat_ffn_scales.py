@@ -76,10 +76,15 @@ class LayerFFN(torch.nn.Module):
         super().__init__()
         self.log_alpha = torch.nn.ParameterDict()
         self.trit_float = torch.nn.ParameterDict() if trit_ste else None
-        for mod, (T, a, _) in params.items():
+        for mod, (T, a, w) in params.items():
             if trit_ste:
                 self.register_buffer("T_" + mod, T.round().to(torch.int8))
-                self.trit_float[mod] = torch.nn.Parameter(T.float().contiguous())
+                # Initialize continuous latent weights from w / alpha (clamped to [-3, 3]) so
+                # weights near the +/-0.5 quantization boundaries adapt first while high-confidence
+                # weights remain anchored, avoiding the overfitting of integer-initialized sign steps.
+                inv = torch.where(a > 0, 1.0 / a, torch.zeros_like(a))
+                latent = torch.clamp(w * inv[..., None], -3.0, 3.0)
+                self.trit_float[mod] = torch.nn.Parameter(latent.float().contiguous())
             else:
                 self.register_buffer("T_" + mod, T)
             self.log_alpha[mod] = torch.nn.Parameter(torch.log(a.clamp_min(1e-8)).contiguous())
@@ -91,7 +96,9 @@ class LayerFFN(torch.nn.Module):
             T = Tq + (Tf - Tf.detach())
         else:
             T = getattr(self, "T_" + mod)
-        a = torch.exp(self.log_alpha[mod])
+        a_f32 = torch.exp(self.log_alpha[mod])
+        a_f16 = a_f32.half().float()
+        a = a_f16 + (a_f32 - a_f32.detach())
         N, G, _ = T.shape
         return (T * a[..., None]).reshape(N, G * 256)
 
@@ -111,10 +118,13 @@ def eval_mse(net, x, y, params=None, alpha_override=None):
         else:
             def mm(a, w):
                 return (a.to(torch.bfloat16) @ w.to(torch.bfloat16).T).float()
-            g = mm(x, (params["gate_proj"][0].float() * params["gate_proj"][1][..., None]).reshape(19968, -1))
-            u = mm(x, (params["up_proj"][0].float() * params["up_proj"][1][..., None]).reshape(19968, -1))
+            wg = params["gate_proj"][0].float() * params["gate_proj"][1][..., None]
+            wu = params["up_proj"][0].float() * params["up_proj"][1][..., None]
+            wd = params["down_proj"][0].float() * params["down_proj"][1][..., None]
+            g = mm(x, wg.reshape(wg.shape[0], -1))
+            u = mm(x, wu.reshape(wu.shape[0], -1))
             h = F.silu(g) * u
-            pred = mm(h, (params["down_proj"][0].float() * params["down_proj"][1][..., None]).reshape(6656, -1))
+            pred = mm(h, wd.reshape(wd.shape[0], -1))
         return float(((pred - y) ** 2).mean().item()), float(((pred - y) ** 2).sum().item() / (y ** 2).sum().item())
 
 
@@ -148,9 +158,9 @@ def main():
     ap.add_argument("--auto-recompute-trits", action="store_true",
                     help="recompute trits after training and keep them only if validation MSE improves")
     ap.add_argument("--trit-ste", action="store_true",
-                    help="also update ternary weights with straight-through sign steps")
-    ap.add_argument("--trit-lr", type=float, default=0.02,
-                    help="step size for --trit-ste sign updates")
+                    help="also update continuous latent ternary weights with straight-through Adam")
+    ap.add_argument("--trit-lr", type=float, default=5e-3,
+                    help="learning rate for --trit-ste latent weight updates")
     ap.add_argument("--trit-freeze-zeros", action="store_true",
                     help="with --trit-ste, keep originally zero trits fixed")
     ap.add_argument("--skip-copy", action="store_true")
@@ -187,9 +197,13 @@ def main():
         for mod in ("gate_proj", "up_proj", "down_proj"):
             key = f"blk.{layer}.ffn_{ {'gate_proj':'gate','up_proj':'up','down_proj':'down'}[mod] }.weight"
             params[mod] = load_proj_gpu(shards, layer, mod, imatrix[key])
-        x_all = np.fromfile(os.path.join(args.calib_dir, f"ffn_norm-{layer}.bin"), dtype=np.float32).reshape(-1, 6656)
-        y_all = np.fromfile(os.path.join(args.calib_dir, f"ffn_out-{layer}.bin"), dtype=np.float32).reshape(-1, 6656)
+        hidden_size = params["gate_proj"][0].shape[1] * 256
+        out_size = params["down_proj"][0].shape[0]
+        x_all = np.fromfile(os.path.join(args.calib_dir, f"ffn_norm-{layer}.bin"), dtype=np.float32).reshape(-1, hidden_size)
+        y_all = np.fromfile(os.path.join(args.calib_dir, f"ffn_out-{layer}.bin"), dtype=np.float32).reshape(-1, out_size)
         ntr = args.train_tokens
+        if ntr <= 0 or ntr >= len(x_all):
+            raise ValueError(f"train-tokens ({ntr}) must be in (0, {len(x_all)})")
         x_tr = torch.from_numpy(x_all[:ntr].copy()).cuda()
         y_tr = torch.from_numpy(y_all[:ntr].copy()).cuda()
         x_va = torch.from_numpy(x_all[ntr:].copy()).cuda()
@@ -201,30 +215,30 @@ def main():
                 params[mod] = (T.round().to(torch.int8), a, w)
         init_tr = eval_mse(net, x_tr, y_tr)
         init_va = eval_mse(net, x_va, y_va)
-        opt = torch.optim.Adam(net.log_alpha.parameters(), lr=args.lr)
-        trit_params = list(net.trit_float.parameters()) if args.trit_ste else []
+        param_groups = [{"params": list(net.log_alpha.parameters()), "lr": args.lr}]
+        if args.trit_ste:
+            param_groups.append({"params": list(net.trit_float.parameters()), "lr": args.trit_lr})
+        opt = torch.optim.Adam(param_groups)
         scheduler = None
         if args.lr_schedule == "cosine":
-            scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, args.steps), eta_min=args.lr * 0.05)
+            scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, args.steps), eta_min=min(args.lr, args.trit_lr if args.trit_ste else args.lr) * 0.05)
         for step in range(args.steps):
             net.zero_grad(set_to_none=True)
             pred = net(x_tr)
             loss = ((pred - y_tr) ** 2).mean()
             loss.backward()
-            if args.grad_clip > 0.0:
-                torch.nn.utils.clip_grad_norm_(net.log_alpha.parameters(), args.grad_clip)
-            opt.step()
-            if trit_params:
-                trit_lr_now = args.trit_lr
-                if args.lr_schedule == "cosine" and args.steps > 1:
-                    eta_min = args.trit_lr * 0.05
-                    trit_lr_now = eta_min + 0.5 * (args.trit_lr - eta_min) * (1.0 + math.cos(math.pi * step / (args.steps - 1)))
+            if args.trit_ste and args.trit_freeze_zeros:
                 with torch.no_grad():
                     for mod, p in net.trit_float.items():
                         if p.grad is not None:
-                            if args.trit_freeze_zeros:
-                                p.grad.mul_((getattr(net, "T_" + mod) != 0).to(p.grad.dtype))
-                            p.add_(p.grad.sign(), alpha=-trit_lr_now)
+                            p.grad.mul_((getattr(net, "T_" + mod) != 0).to(p.grad.dtype))
+            if args.grad_clip > 0.0:
+                torch.nn.utils.clip_grad_norm_(net.parameters(), args.grad_clip)
+            opt.step()
+            if args.trit_ste:
+                with torch.no_grad():
+                    for p in net.trit_float.values():
+                        p.clamp_(-3.0, 3.0)
             if scheduler is not None:
                 scheduler.step()
         final_tr = eval_mse(net, x_tr, y_tr)

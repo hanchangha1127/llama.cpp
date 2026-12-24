@@ -15,6 +15,9 @@ on:
       - 'scripts/muse-glimmer/**'
       - 'tests/test-quantize-fns.cpp'
       - 'ggml/src/ggml-common.h'
+      - 'ggml/src/ggml-quants.c'
+      - 'ggml/src/ggml-backend.cpp'
+      - 'tests/test-backend-ops/**'
   pull_request:
     types: [opened, synchronize, reopened]
     paths:
@@ -27,6 +30,9 @@ on:
       - 'scripts/muse-glimmer/**'
       - 'tests/test-quantize-fns.cpp'
       - 'ggml/src/ggml-common.h'
+      - 'ggml/src/ggml-quants.c'
+      - 'ggml/src/ggml-backend.cpp'
+      - 'tests/test-backend-ops/**'
 
 permissions:
   contents: read
@@ -60,6 +66,8 @@ jobs:
         run: cmake --build build --target test-quantize-fns llama-quantize test-backend-ops -j 4
       - name: C quantization tests
         run: ./build/bin/test-quantize-fns -v
+      - name: CPU TQ1_58 backend op tests
+        run: ./build/bin/test-backend-ops test -o MUL_MAT -p type_a=tq1_58 -b CPU
       - name: Python and repacker tests
         env:
           PYTHONPATH: ${{ github.workspace }}/gguf-py

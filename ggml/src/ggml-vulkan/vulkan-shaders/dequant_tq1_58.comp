@@ -1,28 +1,65 @@
 #version 450
 
+#extension GL_EXT_control_flow_attributes : enable
+
 #include "dequant_head.glsl"
 
-layout (local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout (local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout (binding = 0) readonly buffer A {block_tq1_58 data_a[];};
 layout (binding = 1) writeonly buffer D {D_TYPE data_b[];};
 
 void main() {
-    const uint i = gl_GlobalInvocationID.x * 4u;
-
-    if (i >= p.nel) {
+    const uint ib = gl_GlobalInvocationID.x;
+    const uint elem0 = ib * QUANT_K_TQ1_58;
+    if (elem0 >= p.nel) {
         return;
     }
 
-    const uint ib = i / QUANT_K_TQ1_58;
-    const uint e0 = i % QUANT_K_TQ1_58;
+    const int limb_count[16] = int[16](13, 12, 12, 11, 10, 9, 8, 8, 7, 6, 5, 4, 4, 3, 2, 1);
     const block_tq1_58 blk = data_a[ib];
     const float d = tq1_58_scale(blk);
-    const uint chunk = tq1_58_chunk_codes(blk, e0 / 16u);
-    const uint shift = 2u * (e0 % 16u);
+    uint limbs[13];
+    [[unroll]] for (uint k = 0u; k < 13u; ++k) {
+        limbs[k] = tq1_58_limb(blk, k);
+    }
 
-    [[unroll]] for (uint j = 0u; j < 4u && (i + j) < p.nel; ++j) {
-        const uint code = (chunk >> (shift + 2u * j)) & 3u;
-        data_b[i + j] = D_TYPE(d * (float(code) - 1.0f));
+    const bool full_block = (elem0 + QUANT_K_TQ1_58) <= p.nel;
+    for (uint j = 0u; j < 16u; ++j) {
+        uint rem = 0u;
+        for (int k = limb_count[j] - 1; k >= 0; --k) {
+            const uint cur_hi = rem;
+            const uint cur_lo = limbs[k];
+            uint q = tq1_58_mulhi(cur_hi, cur_lo);
+            uint prod_hi, prod_lo;
+            umulExtended(q, 43046721u, prod_hi, prod_lo);
+            const uint borrow = cur_lo < prod_lo ? 1u : 0u;
+            uint r_lo = cur_lo - prod_lo;
+            const uint r_hi = cur_hi - prod_hi - borrow;
+            if (r_hi != 0u || r_lo >= 43046721u) {
+                r_lo -= 43046721u;
+                q += 1u;
+            }
+            limbs[k] = q;
+            rem = r_lo;
+        }
+        const uint base = elem0 + j * 16u;
+        if (full_block) {
+            [[unroll]] for (uint k = 0u; k < 16u; ++k) {
+                uint q, lo;
+                umulExtended(rem, 0x55555556u, q, lo);
+                const uint c = rem - 3u * q;
+                rem = q;
+                data_b[base + k] = D_TYPE(d * (float(c) - 1.0f));
+            }
+        } else {
+            for (uint k = 0u; k < 16u && (base + k) < p.nel; ++k) {
+                uint q, lo;
+                umulExtended(rem, 0x55555556u, q, lo);
+                const uint c = rem - 3u * q;
+                rem = q;
+                data_b[base + k] = D_TYPE(d * (float(c) - 1.0f));
+            }
+        }
     }
 }

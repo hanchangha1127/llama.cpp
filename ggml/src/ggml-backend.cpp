@@ -254,9 +254,28 @@ const char * ggml_backend_buffer_name(ggml_backend_buffer_t buffer) {
     return ggml_backend_buft_name(ggml_backend_buffer_get_type(buffer));
 }
 
+static void (* g_cpu_buffer_invalidate_callback)(const void * base, size_t size) = NULL;
+
+void ggml_backend_cpu_set_memory_invalidate_callback(void (* callback)(const void * base, size_t size)) {
+    g_cpu_buffer_invalidate_callback = callback;
+}
+
+static void ggml_backend_cpu_invalidate_memory(const void * base, size_t size) {
+    if (g_cpu_buffer_invalidate_callback != NULL) {
+        g_cpu_buffer_invalidate_callback(base, size);
+    }
+}
+
 void ggml_backend_buffer_free(ggml_backend_buffer_t buffer) {
     if (buffer == NULL) {
         return;
+    }
+
+    if (ggml_backend_buffer_is_host(buffer) && buffer->size > 0 && buffer->iface.get_base != NULL) {
+        void * base = ggml_backend_buffer_get_base(buffer);
+        if (base != NULL) {
+            ggml_backend_cpu_invalidate_memory(base, buffer->size);
+        }
     }
 
     if (buffer->iface.free_buffer != NULL) {
@@ -3073,18 +3092,6 @@ bool ggml_backend_compare_graph_backend(ggml_backend_t backend1, ggml_backend_t 
 }
 
 // CPU backend - buffer
-
-static void (* g_cpu_buffer_invalidate_callback)(const void * base, size_t size) = NULL;
-
-void ggml_backend_cpu_set_memory_invalidate_callback(void (* callback)(const void * base, size_t size)) {
-    g_cpu_buffer_invalidate_callback = callback;
-}
-
-static void ggml_backend_cpu_invalidate_memory(const void * base, size_t size) {
-    if (g_cpu_buffer_invalidate_callback != NULL) {
-        g_cpu_buffer_invalidate_callback(base, size);
-    }
-}
 
 static void * ggml_backend_cpu_buffer_get_base(ggml_backend_buffer_t buffer) {
     GGML_ASSERT(buffer);

@@ -34,7 +34,9 @@ class HybridFFN(torch.nn.Module):
         if mod == "down_proj":
             return self.fixed_down
         T = self.T_gate if mod == "gate_proj" else self.T_up
-        a = torch.exp(self.log_gate if mod == "gate_proj" else self.log_up)
+        a_f32 = torch.exp(self.log_gate if mod == "gate_proj" else self.log_up)
+        a_f16 = a_f32.half().float()
+        a = a_f16 + (a_f32 - a_f32.detach())
         N, G, _ = T.shape
         return (T * a[..., None]).reshape(N, G * 256)
 
@@ -97,10 +99,14 @@ def main():
         gate = load_proj_gpu(shards, layer, "gate_proj", imatrix[f"blk.{layer}.ffn_gate.weight"])
         up = load_proj_gpu(shards, layer, "up_proj", imatrix[f"blk.{layer}.ffn_up.weight"])
         down = load_proj_gpu(shards, layer, "down_proj", None)
-        fixed_down = down[2].reshape(6656, 19968).contiguous()
-        x_all = np.fromfile(os.path.join(args.calib_dir, f"ffn_norm-{layer}.bin"), dtype=np.float32).reshape(-1, 6656)
-        y_all = np.fromfile(os.path.join(args.calib_dir, f"ffn_out-{layer}.bin"), dtype=np.float32).reshape(-1, 6656)
+        hidden_size = gate[0].shape[1] * 256
+        out_size = down[2].shape[0]
+        fixed_down = down[2].reshape(out_size, -1).contiguous()
+        x_all = np.fromfile(os.path.join(args.calib_dir, f"ffn_norm-{layer}.bin"), dtype=np.float32).reshape(-1, hidden_size)
+        y_all = np.fromfile(os.path.join(args.calib_dir, f"ffn_out-{layer}.bin"), dtype=np.float32).reshape(-1, out_size)
         ntr = args.train_tokens
+        if ntr <= 0 or ntr >= len(x_all):
+            raise ValueError(f"train-tokens ({ntr}) must be in (0, {len(x_all)})")
         x_tr = torch.from_numpy(x_all[:ntr].copy()).cuda()
         y_tr = torch.from_numpy(y_all[:ntr].copy()).cuda()
         x_va = torch.from_numpy(x_all[ntr:].copy()).cuda()

@@ -77,7 +77,7 @@ def main():
 
     kvs = []
     for e in hdr["kvs"]:
-        if e["key"] == "muse-glimmer.header_padding":
+        if e["key"] in ("muse-glimmer.header_padding", "mg.pad"):
             continue
         kvs.append(replacements.get(e["key"], e["raw"]))
     header = q.build_header(kvs, hdr["infos"])
@@ -87,10 +87,15 @@ def main():
     if new_start < old_start:
         # Keep data_start (and therefore all tensor offsets) unchanged by
         # extending the header with a padding string up to old_start.
+        # Fall back to a shorter key when the gap is smaller than the long key's overhead.
         pad_key = "muse-glimmer.header_padding"
         overhead = 20 + len(pad_key)
+        if old_start - len(header) < overhead:
+            pad_key = "mg.pad"
+            overhead = 20 + len(pad_key)
         val_len = old_start - len(header) - overhead
-        assert val_len >= 0, (len(header), old_start, overhead)
+        if val_len < 0:
+            raise SystemExit(f"cannot pad header gap {old_start - len(header)}B with overhead {overhead}B")
         kvs.append(q.kv_string(pad_key, "p" * val_len))
         header = q.build_header(kvs, hdr["infos"])
     assert q.align_up(len(header)) == old_start, (len(header), old_start)

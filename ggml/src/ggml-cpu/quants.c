@@ -621,65 +621,6 @@ static inline uint64_t tq1_58_mulhi_u64(uint64_t a, uint64_t b) {
 #endif
 }
 
-static void tq1_58_decode_block_cpu(const block_tq1_58 * GGML_RESTRICT blk, int8_t * GGML_RESTRICT out) {
-    // 4 base-3 digits packed as a value in [0, 81): digit 0 is least significant.
-    static const int8_t lut4[81][4] = {
-        {-1,-1,-1,-1}, {0,-1,-1,-1}, {1,-1,-1,-1}, {-1,0,-1,-1}, {0,0,-1,-1}, {1,0,-1,-1},
-        {-1,1,-1,-1}, {0,1,-1,-1}, {1,1,-1,-1}, {-1,-1,0,-1}, {0,-1,0,-1}, {1,-1,0,-1},
-        {-1,0,0,-1}, {0,0,0,-1}, {1,0,0,-1}, {-1,1,0,-1}, {0,1,0,-1}, {1,1,0,-1},
-        {-1,-1,1,-1}, {0,-1,1,-1}, {1,-1,1,-1}, {-1,0,1,-1}, {0,0,1,-1}, {1,0,1,-1},
-        {-1,1,1,-1}, {0,1,1,-1}, {1,1,1,-1}, {-1,-1,-1,0}, {0,-1,-1,0}, {1,-1,-1,0},
-        {-1,0,-1,0}, {0,0,-1,0}, {1,0,-1,0}, {-1,1,-1,0}, {0,1,-1,0}, {1,1,-1,0},
-        {-1,-1,0,0}, {0,-1,0,0}, {1,-1,0,0}, {-1,0,0,0}, {0,0,0,0}, {1,0,0,0},
-        {-1,1,0,0}, {0,1,0,0}, {1,1,0,0}, {-1,-1,1,0}, {0,-1,1,0}, {1,-1,1,0},
-        {-1,0,1,0}, {0,0,1,0}, {1,0,1,0}, {-1,1,1,0}, {0,1,1,0}, {1,1,1,0},
-        {-1,-1,-1,1}, {0,-1,-1,1}, {1,-1,-1,1}, {-1,0,-1,1}, {0,0,-1,1}, {1,0,-1,1},
-        {-1,1,-1,1}, {0,1,-1,1}, {1,1,-1,1}, {-1,-1,0,1}, {0,-1,0,1}, {1,-1,0,1},
-        {-1,0,0,1}, {0,0,0,1}, {1,0,0,1}, {-1,1,0,1}, {0,1,0,1}, {1,1,0,1},
-        {-1,-1,1,1}, {0,-1,1,1}, {1,-1,1,1}, {-1,0,1,1}, {0,0,1,1}, {1,0,1,1},
-        {-1,1,1,1}, {0,1,1,1}, {1,1,1,1},
-    };
-
-    uint32_t limbs[13];
-    for (int k = 0; k < 13; ++k) {
-        const uint8_t * p = blk->qs + 4*k;
-        uint32_t v = (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16);
-        if (k < 12) {
-            v |= (uint32_t)p[3] << 24;
-        }
-        limbs[k] = v;
-    }
-
-    // Fast extraction of 16 base-3^16 chunks: q = floor(cur / 3^16) using a 64-bit reciprocal high-multiply, then split each chunk into 4 base-81 digits.
-    const uint32_t M = 43046721u;       // 3^16
-    const uint64_t R = 428528437130ULL; // floor(2^64 / 3^16)
-    // Number of 32-bit limbs needed for the remaining value after extracting j chunks: ceil((256 - 16*j) * log2(3) / 32).
-    static const int limb_count[16] = {13, 12, 12, 11, 10, 9, 8, 8, 7, 6, 5, 4, 4, 3, 2, 1};
-    for (int j = 0; j < 16; ++j) {
-        uint32_t rem = 0;
-        for (int k = limb_count[j] - 1; k >= 0; --k) {
-            const uint64_t cur = ((uint64_t)rem << 32) | limbs[k];
-            uint64_t q = tq1_58_mulhi_u64(cur, R);
-            uint64_t r = cur - q * (uint64_t)M;
-            if (r >= M) {
-                r -= M;
-                q++;
-            }
-            limbs[k] = (uint32_t)q;
-            rem = (uint32_t)r;
-        }
-        int8_t * o = out + 16*j;
-        for (int g = 0; g < 4; ++g) {
-            const uint32_t c = rem % 81u;
-            rem /= 81u;
-            o[4*g + 0] = lut4[c][0];
-            o[4*g + 1] = lut4[c][1];
-            o[4*g + 2] = lut4[c][2];
-            o[4*g + 3] = lut4[c][3];
-        }
-    }
-}
-
 // Direct ternary-state CPU inference for TQ1_58: keep packed base-3 digits and use an 81-entry activation LUT per 4-activation group.
 #if defined(_MSC_VER)
 #define GGML_TQ1_58_TLS __declspec(thread)
@@ -780,14 +721,25 @@ void ggml_vec_dot_fp4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void
 // Cached TQ1_58 -> TQ1_0 row shadow for the CPU backend. The standard TQ1_0
 // AVX2/AVX-512 vec_dot is much faster than decoding base-3 blocks for every
 // dot product, while the converted row is only 1 byte per 256 weights larger.
-// The lookup table is open-addressed and lock-free on hits so the per-row
-// lookup does not serialize worker threads or chase hash chains.
+// Lookups are synchronized against invalidation/clear via cache-line-padded
+// per-slot reader counters so hits have zero cross-core contention while
+// invalidation waits for all active readers before freeing cached rows.
 
-#if defined(_MSC_VER)
+static inline void tq1_58_cpu_pause(void) {
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+    _mm_pause();
+#elif defined(__x86_64__) || defined(__i386__)
+    __asm__ __volatile__("pause");
+#elif defined(__aarch64__) || defined(__arm__)
+    __asm__ __volatile__("yield");
+#endif
+}
+
+#if defined(_MSC_VER) && !defined(__clang__)
 typedef volatile long tq1_58_spinlock_t;
 static void tq1_58_lock(volatile long * l) {
     while (_InterlockedExchange(l, 1)) {
-        _mm_pause();
+        tq1_58_cpu_pause();
     }
 }
 static void tq1_58_unlock(volatile long * l) {
@@ -795,7 +747,9 @@ static void tq1_58_unlock(volatile long * l) {
 }
 typedef volatile long long tq1_58_atomic_t;
 static uintptr_t tq1_58_atomic_load(const tq1_58_atomic_t * p) {
-    return (uintptr_t) *p;
+    uintptr_t v = (uintptr_t) *p;
+    _ReadWriteBarrier();
+    return v;
 }
 static int tq1_58_atomic_cas(tq1_58_atomic_t * p, uintptr_t expected, uintptr_t desired) {
     return (uintptr_t) _InterlockedCompareExchange64((volatile long long *) p, (long long) desired, (long long) expected) == expected;
@@ -805,10 +759,17 @@ static void tq1_58_atomic_store(tq1_58_atomic_t * p, uintptr_t value) {
     *p = (long long) value;
     _ReadWriteBarrier();
 }
+static void tq1_58_atomic_store_seqcst(tq1_58_atomic_t * p, uintptr_t value) {
+    (void) _InterlockedExchange64((volatile long long *) p, (long long) value);
+}
+static uintptr_t tq1_58_atomic_fetch_add(tq1_58_atomic_t * p, int64_t delta) {
+    return (uintptr_t) _InterlockedExchangeAdd64((volatile long long *) p, (long long) delta);
+}
 #else
 typedef volatile int tq1_58_spinlock_t;
 static void tq1_58_lock(volatile int * l) {
     while (__atomic_test_and_set(l, __ATOMIC_ACQUIRE)) {
+        tq1_58_cpu_pause();
     }
 }
 static void tq1_58_unlock(volatile int * l) {
@@ -824,26 +785,82 @@ static int tq1_58_atomic_cas(tq1_58_atomic_t * p, uintptr_t expected, uintptr_t 
 static void tq1_58_atomic_store(tq1_58_atomic_t * p, uintptr_t value) {
     __atomic_store_n(p, value, __ATOMIC_RELEASE);
 }
+static void tq1_58_atomic_store_seqcst(tq1_58_atomic_t * p, uintptr_t value) {
+    __atomic_store_n(p, value, __ATOMIC_SEQ_CST);
+}
+static uintptr_t tq1_58_atomic_fetch_add(tq1_58_atomic_t * p, int64_t delta) {
+    return (uintptr_t) __atomic_fetch_add(p, (uintptr_t) delta, __ATOMIC_SEQ_CST);
+}
 #endif
 
 #define TQ1_58_ROW_BUCKETS (1u << 20)
 #define TQ1_58_ROW_STRIPES 4096
+#define TQ1_58_READER_SLOTS 128
+
+typedef struct {
+    tq1_58_atomic_t count;
+    char pad[64 - sizeof(tq1_58_atomic_t)];
+} tq1_58_reader_slot_t;
 
 typedef struct tq1_58_row_entry {
     uintptr_t key;
+    size_t nbytes;
+    int nblocks;
     void * data;
     uint64_t sig;
     struct tq1_58_row_entry * next;
 } tq1_58_row_entry;
 
+static tq1_58_reader_slot_t g_tq1_58_readers[TQ1_58_READER_SLOTS];
+static tq1_58_atomic_t g_tq1_58_next_reader_slot = 0;
+static tq1_58_atomic_t g_tq1_58_writer_active = 0;
+static GGML_TQ1_58_TLS int g_tq1_58_tls_reader_slot = -1;
+
 static tq1_58_atomic_t g_tq1_58_row_buckets_atomic = 0;
 static tq1_58_atomic_t g_tq1_58_row_min_key = 0;
-static tq1_58_atomic_t g_tq1_58_row_max_key = 0;
+static tq1_58_atomic_t g_tq1_58_row_max_end = 0;
 static tq1_58_spinlock_t g_tq1_58_row_init_lock = 0;
 static tq1_58_spinlock_t g_tq1_58_row_mutate_lock = 0;
 static tq1_58_spinlock_t g_tq1_58_row_locks[TQ1_58_ROW_STRIPES] = {0};
 static tq1_58_atomic_t g_tq1_58_digit4_lut_ready = 0;
 static uint32_t g_tq1_58_digit4_lut[81];
+
+static inline int tq1_58_reader_enter(void) {
+    int slot = g_tq1_58_tls_reader_slot;
+    if (slot < 0) {
+        slot = (int) (tq1_58_atomic_fetch_add(&g_tq1_58_next_reader_slot, 1) & (TQ1_58_READER_SLOTS - 1));
+        g_tq1_58_tls_reader_slot = slot;
+    }
+    for (;;) {
+        while (tq1_58_atomic_load(&g_tq1_58_writer_active) != 0) {
+            tq1_58_cpu_pause();
+        }
+        tq1_58_atomic_fetch_add(&g_tq1_58_readers[slot].count, 1);
+        if (tq1_58_atomic_load(&g_tq1_58_writer_active) == 0) {
+            return slot;
+        }
+        tq1_58_atomic_fetch_add(&g_tq1_58_readers[slot].count, -1);
+    }
+}
+
+static inline void tq1_58_reader_exit(int slot) {
+    tq1_58_atomic_fetch_add(&g_tq1_58_readers[slot].count, -1);
+}
+
+static void tq1_58_writer_enter(void) {
+    tq1_58_lock(&g_tq1_58_row_mutate_lock);
+    tq1_58_atomic_store_seqcst(&g_tq1_58_writer_active, 1);
+    for (int i = 0; i < TQ1_58_READER_SLOTS; ++i) {
+        while (tq1_58_atomic_load(&g_tq1_58_readers[i].count) != 0) {
+            tq1_58_cpu_pause();
+        }
+    }
+}
+
+static void tq1_58_writer_exit(void) {
+    tq1_58_atomic_store_seqcst(&g_tq1_58_writer_active, 0);
+    tq1_58_unlock(&g_tq1_58_row_mutate_lock);
+}
 
 static const uint32_t * tq1_58_digit4_lut_get(void) {
     if (!tq1_58_atomic_load(&g_tq1_58_digit4_lut_ready)) {
@@ -867,12 +884,19 @@ static const uint32_t * tq1_58_digit4_lut_get(void) {
 
 static uint64_t tq1_58_row_sig(const block_tq1_58 * x, int nblocks) {
     const int idx[3] = { 0, nblocks / 2, nblocks - 1 };
-    uint64_t h = 1469598103934665603ULL;
+    uint64_t h = 1469598103934665603ULL ^ (uint64_t) (uint32_t) nblocks;
+    h *= 1099511628211ULL;
     for (int s = 0; s < 3; ++s) {
         uint64_t lo;
-        const uint8_t * p = x[idx[s]].qs;
-        memcpy(&lo, p, sizeof(lo));
+        uint64_t hi;
+        uint16_t d_bits;
+        const block_tq1_58 * blk = &x[idx[s]];
+        memcpy(&lo, blk->qs, sizeof(lo));
+        memcpy(&hi, blk->qs + sizeof(blk->qs) - sizeof(hi), sizeof(hi));
+        memcpy(&d_bits, &blk->d, sizeof(d_bits));
         h ^= lo;
+        h *= 1099511628211ULL;
+        h ^= hi ^ ((uint64_t) d_bits << 48);
         h *= 1099511628211ULL;
     }
     return h;
@@ -963,7 +987,7 @@ static tq1_58_atomic_t * tq1_58_row_buckets_get(void) {
         buckets = (tq1_58_atomic_t *) calloc(TQ1_58_ROW_BUCKETS, sizeof(*buckets));
         GGML_ASSERT(buckets != NULL);
         tq1_58_atomic_store(&g_tq1_58_row_min_key, 0);
-        tq1_58_atomic_store(&g_tq1_58_row_max_key, 0);
+        tq1_58_atomic_store(&g_tq1_58_row_max_end, 0);
         tq1_58_atomic_store(&g_tq1_58_row_buckets_atomic, (uintptr_t) buckets);
     }
     tq1_58_unlock(&g_tq1_58_row_init_lock);
@@ -977,7 +1001,7 @@ static void * tq1_58_row_insert(const void * vx, int nblocks, uint64_t sig) {
     tq1_58_lock(lock);
     tq1_58_row_entry * head = (tq1_58_row_entry *) tq1_58_atomic_load(&buckets[bucket]);
     for (tq1_58_row_entry * e = head; e != NULL; e = e->next) {
-        if (e->key == (uintptr_t) vx && e->sig == sig) {
+        if (e->key == (uintptr_t) vx && e->nblocks == nblocks && e->sig == sig) {
             void * data = e->data;
             tq1_58_unlock(lock);
             return data;
@@ -988,12 +1012,16 @@ static void * tq1_58_row_insert(const void * vx, int nblocks, uint64_t sig) {
     void * data = malloc((size_t) nblocks * sizeof(block_tq1_0));
     GGML_ASSERT(data != NULL);
     tq1_58_row_to_tq1_0((const block_tq1_58 *) vx, (block_tq1_0 *) data, nblocks);
-    entry->key = (uintptr_t) vx;
+    const uintptr_t key = (uintptr_t) vx;
+    const size_t row_nbytes = (size_t) nblocks * sizeof(block_tq1_58);
+    const uintptr_t end = key + row_nbytes;
+    entry->key = key;
+    entry->nbytes = row_nbytes;
+    entry->nblocks = nblocks;
     entry->data = data;
     entry->sig = sig;
     entry->next = head;
     tq1_58_atomic_store(&buckets[bucket], (uintptr_t) entry);
-    uintptr_t key = (uintptr_t) vx;
     uintptr_t min_key = tq1_58_atomic_load(&g_tq1_58_row_min_key);
     if (min_key == 0 || key < min_key) {
         while (!tq1_58_atomic_cas(&g_tq1_58_row_min_key, min_key, key)) {
@@ -1003,11 +1031,11 @@ static void * tq1_58_row_insert(const void * vx, int nblocks, uint64_t sig) {
             }
         }
     }
-    uintptr_t max_key = tq1_58_atomic_load(&g_tq1_58_row_max_key);
-    if (key > max_key) {
-        while (!tq1_58_atomic_cas(&g_tq1_58_row_max_key, max_key, key)) {
-            max_key = tq1_58_atomic_load(&g_tq1_58_row_max_key);
-            if (max_key >= key) {
+    uintptr_t max_end = tq1_58_atomic_load(&g_tq1_58_row_max_end);
+    if (end > max_end) {
+        while (!tq1_58_atomic_cas(&g_tq1_58_row_max_end, max_end, end)) {
+            max_end = tq1_58_atomic_load(&g_tq1_58_row_max_end);
+            if (max_end >= end) {
                 break;
             }
         }
@@ -1026,7 +1054,7 @@ static void * tq1_58_get_tq1_0_row(const void * vx, int n) {
     const size_t bucket = tq1_58_row_hash(vx) & (TQ1_58_ROW_BUCKETS - 1);
     tq1_58_row_entry * e = (tq1_58_row_entry *) tq1_58_atomic_load(&buckets[bucket]);
     while (e != NULL) {
-        if (e->key == (uintptr_t) vx && e->sig == sig) {
+        if (e->key == (uintptr_t) vx && e->nblocks == nblocks && e->sig == sig) {
             return e->data;
         }
         e = e->next;
@@ -1035,7 +1063,7 @@ static void * tq1_58_get_tq1_0_row(const void * vx, int n) {
 }
 
 void ggml_cpu_tq1_58_cache_clear(void) {
-    tq1_58_lock(&g_tq1_58_row_mutate_lock);
+    tq1_58_writer_enter();
     tq1_58_atomic_t * buckets = (tq1_58_atomic_t *) tq1_58_atomic_load(&g_tq1_58_row_buckets_atomic);
     if (buckets != NULL) {
         for (size_t i = 0; i < TQ1_58_ROW_BUCKETS; ++i) {
@@ -1050,9 +1078,9 @@ void ggml_cpu_tq1_58_cache_clear(void) {
         free((void *) (uintptr_t) buckets);
         tq1_58_atomic_store(&g_tq1_58_row_buckets_atomic, 0);
         tq1_58_atomic_store(&g_tq1_58_row_min_key, 0);
-        tq1_58_atomic_store(&g_tq1_58_row_max_key, 0);
+        tq1_58_atomic_store(&g_tq1_58_row_max_end, 0);
     }
-    tq1_58_unlock(&g_tq1_58_row_mutate_lock);
+    tq1_58_writer_exit();
 }
 
 void ggml_cpu_tq1_58_cache_invalidate_range(const void * base, size_t size) {
@@ -1064,31 +1092,40 @@ void ggml_cpu_tq1_58_cache_invalidate_range(const void * base, size_t size) {
         return;
     }
     const uintptr_t lo = (uintptr_t) base;
-    const uintptr_t hi = lo + size;
+    const uintptr_t hi = (lo + size >= lo) ? (lo + size) : UINTPTR_MAX;
     const uintptr_t min_key = tq1_58_atomic_load(&g_tq1_58_row_min_key);
-    const uintptr_t max_key = tq1_58_atomic_load(&g_tq1_58_row_max_key);
-    if (min_key == 0 || hi <= min_key || lo > max_key) {
+    const uintptr_t max_end = tq1_58_atomic_load(&g_tq1_58_row_max_end);
+    if (min_key == 0 || hi <= min_key || lo >= max_end) {
         return;
     }
-    tq1_58_lock(&g_tq1_58_row_mutate_lock);
+    tq1_58_writer_enter();
     buckets = (tq1_58_atomic_t *) tq1_58_atomic_load(&g_tq1_58_row_buckets_atomic);
     if (buckets == NULL) {
-        tq1_58_unlock(&g_tq1_58_row_mutate_lock);
+        tq1_58_writer_exit();
         return;
     }
     size_t live = 0;
+    uintptr_t new_min = 0;
+    uintptr_t new_max_end = 0;
     for (size_t i = 0; i < TQ1_58_ROW_BUCKETS; ++i) {
         tq1_58_row_entry * e = (tq1_58_row_entry *) tq1_58_atomic_load(&buckets[i]);
         tq1_58_row_entry * kept = NULL;
         while (e != NULL) {
             tq1_58_row_entry * next = e->next;
-            if (e->key >= lo && e->key < hi) {
+            const uintptr_t e_end = e->key + e->nbytes;
+            if (e->key < hi && e_end > lo) {
                 free(e->data);
                 free(e);
             } else {
                 e->next = kept;
                 kept = e;
                 ++live;
+                if (new_min == 0 || e->key < new_min) {
+                    new_min = e->key;
+                }
+                if (e_end > new_max_end) {
+                    new_max_end = e_end;
+                }
             }
             e = next;
         }
@@ -1098,9 +1135,12 @@ void ggml_cpu_tq1_58_cache_invalidate_range(const void * base, size_t size) {
         free((void *) (uintptr_t) buckets);
         tq1_58_atomic_store(&g_tq1_58_row_buckets_atomic, 0);
         tq1_58_atomic_store(&g_tq1_58_row_min_key, 0);
-        tq1_58_atomic_store(&g_tq1_58_row_max_key, 0);
+        tq1_58_atomic_store(&g_tq1_58_row_max_end, 0);
+    } else {
+        tq1_58_atomic_store(&g_tq1_58_row_min_key, new_min);
+        tq1_58_atomic_store(&g_tq1_58_row_max_end, new_max_end);
     }
-    tq1_58_unlock(&g_tq1_58_row_mutate_lock);
+    tq1_58_writer_exit();
 }
 
 void ggml_vec_dot_tq1_58_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
@@ -1108,8 +1148,10 @@ void ggml_vec_dot_tq1_58_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const v
     assert(nrc == 1);
     UNUSED(nrc);
     UNUSED(bx);
+    const int slot = tq1_58_reader_enter();
     void * row = tq1_58_get_tq1_0_row(vx, n);
     ggml_vec_dot_tq1_0_q8_K(n, s, bs, row, 0, vy, by, 1);
+    tq1_58_reader_exit(slot);
 }
 
 void ggml_vec_dot_tq1_58_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {

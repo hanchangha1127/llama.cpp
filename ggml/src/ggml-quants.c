@@ -2814,7 +2814,7 @@ size_t quantize_tq1_58(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst
     const size_t row_size = ggml_row_size(GGML_TYPE_TQ1_58, n_per_row);
     char * qrow = (char *)dst;
     for (int64_t row = 0; row < nrow; ++row) {
-        quantize_row_tq1_58_ref_impl(src, (block_tq1_58 *)qrow, n_per_row, quant_weights ? quant_weights + row * n_per_row : NULL);
+        quantize_row_tq1_58_ref_impl(src, (block_tq1_58 *)qrow, n_per_row, quant_weights);
         src  += n_per_row;
         qrow += row_size;
     }
@@ -6038,6 +6038,10 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
         case GGML_TYPE_TQ1_58:
             {
                 VALIDATE_ROW_DATA_D_F16_IMPL(block_tq1_58, data, nb);
+            } break;
+        case GGML_TYPE_FP4:
+            {
+                VALIDATE_ROW_DATA_D_F16_IMPL(block_fp4, data, nb);
             } break;
         case GGML_TYPE_IQ1_S:
             {
