@@ -1,5 +1,7 @@
 name: Muse Glimmer 1.58-bit
 
+# test-quantize-fns includes CPU row-cache and contiguous range-cache invalidation tests.
+
 on:
   workflow_dispatch:
   push:
