@@ -1497,6 +1497,23 @@ static size_t ggml_backend_cuda_buffer_type_get_alloc_size(ggml_backend_buffer_t
             GGML_ASSERT(tensor->nb[0] == ggml_element_size(tensor));
             size += ggml_row_size(tensor->type, MATRIX_ROW_PADDING - ne0 % MATRIX_ROW_PADDING);
         }
+        if (ggml_cuda_tq1_replace_shadow_enabled() && tensor->view_src == nullptr && ggml_is_contiguous(tensor)) {
+            const int cc = ggml_cuda_info().devices[buft_ctx->device].cc;
+            const ggml_type shadow_type = ggml_cuda_tq1_shadow_type(tensor->type, cc);
+            if (shadow_type != tensor->type) {
+                const int64_t ne = ggml_nelements(tensor);
+                if (ne > 0 && ne % QK_K == 0) {
+                    const size_t shadow_blk_sz = (shadow_type == GGML_CUDA_TYPE_TQ1_B81) ? sizeof(block_tq1_b81) : sizeof(block_tq2_0);
+                    size_t shadow_size = (size_t) (ne / QK_K) * shadow_blk_sz;
+                    if (ne0 % MATRIX_ROW_PADDING != 0) {
+                        shadow_size += ((size_t) (MATRIX_ROW_PADDING - ne0 % MATRIX_ROW_PADDING) / QK_K) * shadow_blk_sz;
+                    }
+                    if (shadow_size > size) {
+                        size = shadow_size;
+                    }
+                }
+            }
+        }
     }
 
     return size;

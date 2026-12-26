@@ -1037,6 +1037,53 @@ static int test_tq1_58_cpu_range_cache(bool verbose) {
     return failed;
 }
 
+static int test_quantize_q8_k_signed_max_tie(bool verbose) {
+    const auto * q8k = ggml_get_type_traits_cpu(GGML_TYPE_Q8_K);
+    if (q8k == nullptr || q8k->from_float == nullptr) {
+        return 1;
+    }
+
+    constexpr int n = 256;
+    const size_t row_size = ggml_row_size(GGML_TYPE_Q8_K, n);
+    std::vector<float> x(n, 0.0f);
+    std::vector<uint8_t> y(row_size);
+    bool failed = false;
+
+    // The reference uses the first element in memory order for the signed max.
+    // Exercise ties whose first occurrence is in a higher SIMD lane than a later one.
+    const struct { int first; int second; float first_sign; } cases[] = {
+        { 1, 32, -1.0f },
+        { 3, 16, -1.0f },
+        { 17, 48, -1.0f },
+        { 17, 32,  1.0f },
+        { 0, 16,  1.0f },
+    };
+    for (const auto & c : cases) {
+        std::fill(x.begin(), x.end(), 0.0f);
+        x[c.first]  = c.first_sign;
+        x[c.second] = -c.first_sign;
+        q8k->from_float(x.data(), y.data(), n);
+
+        const int8_t q_first  = (int8_t) y[4 + c.first];
+        const int8_t q_second = (int8_t) y[4 + c.second];
+        // The signed max is always quantized to -127 and its opposite to +127.
+        const int8_t exp_first  = -127;
+        const int8_t exp_second = 127;
+        if (q_first != exp_first || q_second != exp_second) {
+            if (verbose) {
+                printf("  tie case first=%d second=%d sign=%g: q_first=%d q_second=%d (expected %d, %d)\n",
+                       c.first, c.second, (double) c.first_sign, (int) q_first, (int) q_second, (int) exp_first, (int) exp_second);
+            }
+            failed = true;
+        }
+    }
+
+    if (failed || verbose) {
+        printf(" q8_K signed max tie:             %s\n", RESULT_STR[failed]);
+    }
+    return failed;
+}
+
 int main(int argc, char * argv[]) {
     bool verbose = false;
 
@@ -1067,6 +1114,7 @@ int main(int argc, char * argv[]) {
     num_failed += test_fp4_and_tq1_58_validate(verbose);
     num_failed += test_tq1_58_cpu_cache(verbose);
     num_failed += test_tq1_58_cpu_range_cache(verbose);
+    num_failed += test_quantize_q8_k_signed_max_tie(verbose);
 
     if (num_failed || verbose) {
         printf("%d tests failed\n", num_failed);

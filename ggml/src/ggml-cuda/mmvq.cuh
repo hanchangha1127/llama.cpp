@@ -25,6 +25,17 @@ void ggml_cuda_mul_mat_vec_q_2out(ggml_backend_cuda_context & ctx,
     const ggml_tensor * src0_a, const ggml_tensor * src0_b, const ggml_tensor * src1,
     ggml_tensor * dst_a, ggml_tensor * dst_b);
 
+// Four Q4_1 mat-vecs as two same-shape pairs over the same single-token activation (e.g. attention gate+Q and K+V).
+void ggml_cuda_mul_mat_vec_q_2pair(ggml_backend_cuda_context & ctx,
+    const ggml_tensor * src0_a, const ggml_tensor * src0_b,
+    const ggml_tensor * src0_c, const ggml_tensor * src0_d,
+    const ggml_tensor * src1,
+    ggml_tensor * dst_a, ggml_tensor * dst_b,
+    ggml_tensor * dst_c, ggml_tensor * dst_d);
+
+// Opt-in in-place TQ1_58/TQ1_0 -> shadow replacement (GGML_CUDA_TQ1_REPLACE_SHADOW=1) to avoid duplicate weight VRAM.
+bool ggml_cuda_tq1_replace_shadow_enabled();
+
 // Lazily expands TQ1_58 or TQ1_0 tensors into a device-side shadow buffer (TQ2_0 on general GPUs, base-81 on RDNA3.5/RDNA4_M) so the optimized ternary MMVQ/MMQ kernels can be used.
 const void * ggml_cuda_tq1_get_shadow_tq2_0(const ggml_tensor * tensor, cudaStream_t stream);
 const void * ggml_cuda_tq1_get_shadow_b81(const ggml_tensor * tensor, cudaStream_t stream);

@@ -1,5 +1,9 @@
 #version 450
 
+#if RMS_NORM_ROPE_FP4_OUT
+#extension GL_EXT_shader_8bit_storage : require
+#endif
+
 #include "generic_binary_head.glsl"
 #include "types.glsl"
 
@@ -28,8 +32,54 @@ shared FLOAT_TYPE rope_data_a[2*BLOCK_SIZE];
 
 layout (binding = 3) readonly buffer R_Y {int rope_data_pos[];};
 layout (binding = 4) readonly buffer R_Z {float rope_data_ff[];};
+#if RMS_NORM_ROPE_FP4_OUT
+layout (binding = 5) writeonly buffer R_D_FP4 {block_fp4 rope_data_fp4[];};
+shared float rope_data_d[2*BLOCK_SIZE];
+#else
 layout (binding = 5) writeonly buffer R_D {ROPE_D_TYPE rope_data_d[];};
+#endif
 layout (binding = 6) readonly buffer R_I {uvec2 rope_data_i[];}; // indices for set_rows
+
+#if RMS_NORM_ROPE_FP4_OUT
+uint rms_rope_fp32_to_fp16_rte_nonneg(float x) {
+    const uint u = floatBitsToUint(x) & 0x7FFFFFFFu;
+    const uint exp = u >> 23;
+    const uint mant = u & 0x7FFFFFu;
+    if (exp >= 143u) {
+        return (exp == 255u && mant != 0u) ? 0x7E00u : 0x7C00u;
+    }
+    if (exp >= 113u) {
+        const uint round_bias = 0x0FFFu + ((mant >> 13) & 1u);
+        return ((exp - 112u) << 10) + ((mant + round_bias) >> 13);
+    }
+    if (exp < 102u) {
+        return 0u;
+    }
+    const uint shift = 126u - exp;
+    const uint sig = 0x800000u | mant;
+    uint h = sig >> shift;
+    const uint half_lsb = 1u << (shift - 1u);
+    const uint rem = sig & ((1u << shift) - 1u);
+    if (rem > half_lsb || (rem == half_lsb && (h & 1u) != 0u)) {
+        h += 1u;
+    }
+    return h;
+}
+
+uint rms_rope_quantize_fp4_code(float v) {
+    const float a = abs(v);
+    uint code = 0u;
+    if (a > 0.25) code = 1u;
+    if (a > 0.75) code = 2u;
+    if (a > 1.25) code = 3u;
+    if (a > 1.75) code = 4u;
+    if (a > 2.5)  code = 5u;
+    if (a > 3.5)  code = 6u;
+    if (a > 5.0)  code = 7u;
+    if (v < 0.0)  code |= 8u;
+    return code;
+}
+#endif
 
 #include "rope_params.glsl"
 // rope reads the shared-memory norm output, which is always FLOAT_TYPE regardless of the input type
@@ -206,6 +256,13 @@ void rms_norm(uint num_iters) {
 #if RMS_NORM_ROPE_FUSION
             barrier();
             rope_params rp = p.rope;
+#if RMS_NORM_ROPE_FP4_OUT
+            rp.d_offset = 0u;
+            rp.nb11 = 0u;
+            rp.nb12 = 0u;
+            rp.nb13 = 0u;
+            rp.set_rows_stride = 0u;
+#endif
             for (uint t = 2*tid; t < ncols; t += 2*BLOCK_SIZE) {
                 if (rp.rope_mode == GGML_ROPE_TYPE_NEOX) {
                     rope_neox(t, row, channel, samp, rp);
@@ -215,6 +272,27 @@ void rms_norm(uint num_iters) {
                     rope_multi(t, row, channel, samp, rp);
                 }
             }
+#if RMS_NORM_ROPE_FP4_OUT
+            barrier();
+            const uint nblocks_row = ncols / QUANT_K_FP4;
+            const uint dst_base = p.rope.d_offset + rope_data_i[channel].x * p.rope.set_rows_stride + row * nblocks_row;
+            for (uint b = tid; b < nblocks_row; b += BLOCK_SIZE) {
+                const uint sbase = b * QUANT_K_FP4;
+                float amax = 0.0;
+                [[unroll]] for (uint j = 0u; j < QUANT_K_FP4; ++j) {
+                    amax = max(amax, abs(rope_data_d[sbase + j]));
+                }
+                precise const float d_raw = amax / 6.0;
+                const float d = unpackHalf2x16(rms_rope_fp32_to_fp16_rte_nonneg(d_raw)).x;
+                precise const float id = (d > 0.0) ? (1.0 / d) : 0.0;
+                rope_data_fp4[dst_base + b].d = float16_t(d);
+                [[unroll]] for (uint j = 0u; j < QUANT_K_FP4 / 2u; ++j) {
+                    const uint q0 = rms_rope_quantize_fp4_code(rope_data_d[sbase + 2u * j + 0u] * id);
+                    const uint q1 = rms_rope_quantize_fp4_code(rope_data_d[sbase + 2u * j + 1u] * id);
+                    rope_data_fp4[dst_base + b].qs[j] = uint8_t(q0 | (q1 << 4u));
+                }
+            }
+#endif
 #endif
         }
     }

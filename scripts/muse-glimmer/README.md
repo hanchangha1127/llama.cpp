@@ -264,6 +264,13 @@ TQ1_0 repacks and bundles the repacker/QAT scripts under `scripts/`.
   architectures stay on the TQ2_0 path without allocating duplicate B81 decode
   shadows, and device shadow caches are invalidated on buffer free and tensor
   mutation hooks.
+- Eighth-pass GPU runtime additions include multi-warp 2-row B81/Q4_1 MMVQ,
+  a GLU -> Q8_1 scratch epilogue, a 4-projection Q4_1 `2+2` launch, the 5-node
+  post-norm + add + pre-norm dual-output kernel, direct RoPE -> FP4 SET_ROWS
+  fusion, and opt-in in-place shadow replacement
+  (`GGML_CUDA_TQ1_REPLACE_SHADOW=1` / `GGML_VK_TQ1_REPLACE_SHADOW=1`). The
+  B81 MMQ scale loader distributes `bxi->d` by row; a shared-memory LDS copy of
+  the 81-entry LUT was measured slower on PP and reverted.
 - CPU fallback uses contiguous per-tensor TQ1_58->TQ1_0 shadow ranges (`MUL_MAT`
   2D/3D/4D + `MUL_MAT_ID` active expert slices) with a lock-free reader fast
   path in `ggml_cpu_tq1_58_prepare_range()`, atomic range-list pointers,
@@ -271,43 +278,44 @@ TQ1_0 repacks and bundles the repacker/QAT scripts under `scripts/`.
   depth amortized per matmul chunk. Direct/non-contiguous rows use the
   signature-checked row cache; all host buffer frees (including `mmap`/`from_ptr`)
   and mutations invalidate overlapping ranges. AVX-512 kernels cover 4-block
-  VBMI+VNNI `TQ1_0 × Q8_K` (4× fewer LUT loads, full 64B `qs1`/`qh`), 512-bit
-  2-block VNNI `Q4_1 × Q8_1` (4-block unrolled), and single-pass 64-weight
-  AVX-512BW+VNNI `FP4 × Q8_0`, with AVX2 fallbacks.
+  VBMI+VNNI `TQ1_0 x Q8_K`, 512-bit 2-block VNNI `Q4_1 x Q8_1`, and
+  single-pass 64-weight AVX-512BW+VNNI `FP4 x Q8_0`, with AVX2 fallbacks.
+  Eighth-pass CPU additions include AVX-512/AVX2 `quantize_row_q8_K` and
+  AVX-512 `quantize_row_q8_1`, parallel range shadow fill with reader-pinned
+  pointers, F16C `q4_1` scale loads, and `llamafile_sgemm` AVX-512 kernels for
+  `Q4_1 x Q8_1` and `TQ1_0 x Q8_K`.
 - Vulkan implements native TQ1_58 dequantize/get-rows/matvec/matmul, a lazy
   GPU `TQ1_0` shadow cache (`tq1_58_to_tq1_0.comp`, ~4.37 GB Pure / ~2.91 GB
   Hybrid, automatically invalidated on buffer free/clear/write/copy, opt-out via
   `GGML_VK_TQ1_58_NO_SHADOW=1`), integer `TQ1_0 × Q8_1` (`dotPacked4x8EXT`)
-  `mul_mat_vecq` decode shaders (`MUL_MAT` + `MUL_MAT_ID`, hoisted 16-element
-  tiles) for batched/non-RDNA3/4 paths while RDNA3/RDNA4 single-token decode
-  keeps the faster 256-entry LUT FP `mul_mat_vec_tq1_0.comp` (`NUM_ROWS = 4`),
+  single-pass `mul_mat_vec_tq1_0_q8_1.comp` decode (default on RDNA3/RDNA4
+  too; 21.19 vs 20.80 t/s against the LUT path), dense Gate+Up+GLU fusion,
   integer cooperative-matrix `TQ1_0` prompt processing (`mul_mmq_cm1` for
-  `MUL_MAT` and `MUL_MAT_ID`) plus non-coopmat `mul_mmq.comp` `TQ1_0 × Q8_1`
-  fallback, and native `GGML_TYPE_FP4` KV cache (`SET_ROWS`, IEEE-754 RTE
-  `CPY`, `dequant_fp4_transpose`, `FLASH_ATTN_EXT`).
+  `MUL_MAT` and `MUL_MAT_ID`) plus non-coopmat `mul_mmq.comp` `TQ1_0 x Q8_1`
+  fallback, a direct `RMS_NORM + MUL + ROPE + SET_ROWS(FP4)` variant, and
+  native `GGML_TYPE_FP4` KV cache (`SET_ROWS`, IEEE-754 RTE `CPY`,
+  `dequant_fp4_transpose`, `FLASH_ATTN_EXT`). Muse Glimmer's default graph has
+  a Hadamard KV rotation between RoPE and SET_ROWS, so its active RoPE path is
+  the 3-node `RMS_NORM + MUL + ROPE` fusion; the direct FP4 path was verified
+  with `LLAMA_ATTN_ROT_DISABLE=1` (fusion ON/OFF identical).
 - Tests: `test-quantize-fns` (0 failed) covers TQ1_58 roundtrip, AVX-512/AVX2
   `Q4_1`/`TQ1_0`/`FP4` dots, 4-row imatrix weighting, FP4/TQ1_58 validation,
   CPU row-cache invalidation + 4-thread stress, and CPU range-cache growth /
-  aligned sub-view reuse / `mul_mat_id` / concurrent mutation stress;
-  `test-backend-ops` passes `MUL_MAT` `q4_1|tq1_0|tq1_58|fp4` 137/137 on both
-  ROCm0 and CPU, full `MUL_MAT_ID` 1768/1768 (ROCm0) and 1794/1794 (CPU)
-  including 16/16 TQ1_0/TQ1_58 cases, Vulkan0 `MUL_MAT` 34/34 &
-  `MUL_MAT_ID` 16/16 (both default MMVQ+CM1 and `GGML_VK_DISABLE_COOPMAT=1`
-  non-coopmat MMQ), `NO_SHADOW=1` 18/18, and `FLASH_ATTN_EXT` `fp4` 25/25 on
-  ROCm0/CPU/Vulkan0; `CPY`/`SET_ROWS` `fp4` pass 16/16 Vulkan0 (19/19 ROCm0,
-  97/97 CPU); `gguf-py/tests` passes 23/23 tests. Shared-machine Vulkan FP4 KV
-  benchmarks (`-t 1 -fa on`, 3 reps) measure Pure PP128 362.95 / PP512 406.97 /
-  TG64 19.82 t/s and Hybrid PP128 369.71 / PP512 392.28 / TG64 16.62 t/s;
-  keeping the LUT path for RDNA3/RDNA4 single-token decode raised Pure TG64
-  from 15.50 t/s with the integer `TQ1_0 x Q8_1` path.
-- RDNA3.5 tuning with exclusive resources kept the existing J=128/I=64/128-thread/
-  occupancy-3/Stream-K B81 MMQ tile (upgraded to single 32-bit `memcpy` global
-  loads and pure 32-bit B81 decode extraction) and the FP4 GQA-16 FA tile (with
-  register-only E2M1 decoding and RDNA4_M support). The best runtime settings
-  are `-t 1 -b 2048 -ub 512 -ctk fp4 -ctv fp4 -fa on` (full-power verification:
-  Pure PP4 80.08 / PP128 393.56 / PP512 423.36 / TG64 22.45–22.89 t/s,
-  depth-2048 TG64 21.70 t/s; Hybrid PP4 59.72–60.90 / PP512 397.04–399.97 /
-  TG64 17.39–17.91 t/s). `run-vl.bat` also defaults to `-ctk fp4 -ctv fp4 -fa on`
-  and forwards extra CLI arguments.
+  aligned sub-view reuse / `mul_mat_id` / concurrent mutation stress, plus the
+  new `q8_K` signed-max tie test; `test-backend-ops` passes `MUL_MAT` and
+  `MUL_MAT_ID` (`q4_1|tq1_0|tq1_58|fp4`) 232/232 on CPU and ROCm0, ROCm0
+  `ROPE`/`RMS_NORM` 835/835 and FP4 `SET_ROWS`/`CPY`/`FLASH_ATTN_EXT` 44/44,
+  Vulkan0 `MUL_MAT`/`MUL_MAT_ID` plus replace/no-shadow/non-coopmat checks,
+  `ROPE`/`RMS_NORM` 855/855 and FP4 misc 16/16; `gguf-py/tests` passes 19 and
+  skips 4. Eighth-pass benchmarks (`-t 1 -fa on -ctk fp4 -ctv fp4`, 3 reps):
+  Vulkan Pure PP128/PP512/TG64 = 360.34/410.18/21.19, Hybrid = 380.21/397.31/17.24;
+  ROCm Pure = 413.99/442.48/23.04, Hybrid = 391.69/418.03/17.41; CPU Pure
+  PP128/TG64 = 127.37/4.56.
+- RDNA3.5 tuning with exclusive resources kept the J=128/I=64/128-thread/
+  occupancy-3/Stream-K B81 MMQ tile (single 32-bit `memcpy` global loads and
+  pure 32-bit B81 decode extraction) and the FP4 GQA-16 FA tile. The best
+  runtime settings are `-t 1 -b 2048 -ub 512 -ctk fp4 -ctv fp4 -fa on`.
+  `run-vl.bat` also defaults to `-ctk fp4 -ctv fp4 -fa on` and forwards extra
+  CLI arguments.
 - Hugging Face repositories keep 2 main TQ1_58 GGUFs at the root and store the
   lossless TQ1_0 compatibility repacks under `compat/`.

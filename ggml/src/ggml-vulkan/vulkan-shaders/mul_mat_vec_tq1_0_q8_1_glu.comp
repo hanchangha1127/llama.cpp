@@ -1,0 +1,264 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_integer_dot_product : require
+
+#if USE_SUBGROUP_ADD || USE_SUBGROUP_ADD_NO_SHMEM
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#endif
+
+#include "types.glsl"
+#include "unary_ops.glsl"
+
+layout(constant_id = 0) const uint BLOCK_SIZE = 32;
+layout(constant_id = 1) const uint NUM_ROWS = 2;
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Parameters {
+    uint ncols;
+    uint nrows;
+    uint stride_a;
+    uint glu_op;
+    float glu_limit;
+} p;
+
+layout(binding = 0) readonly buffer AGate { block_tq1_0_packed16 data_gate[]; };
+layout(binding = 1) readonly buffer AUp   { block_tq1_0_packed16 data_up[]; };
+layout(binding = 2) readonly buffer B     { block_q8_1_x4 data_b[]; };
+layout(binding = 3) writeonly buffer D    { D_TYPE data_d[]; };
+
+uint32_t tq1_0_load_u32(const uint16_t lo, const uint16_t hi) {
+    return uint32_t(lo) | (uint32_t(hi) << 16u);
+}
+
+int32_t tq1_0_step_trits(inout uint32_t e, inout uint32_t o) {
+    e *= 3u;
+    o *= 3u;
+    const uint32_t u4 = ((e >> 8) & 0x00030003u) | (o & 0x03000300u);
+    e &= 0x00FF00FFu;
+    o &= 0x00FF00FFu;
+    return int32_t(((u4 | 0x80808080u) - 0x01010101u) ^ 0x80808080u);
+}
+
+int32_t tq1_0_unpack4_pow3(const uint32_t raw, const uint32_t pow3) {
+    const uint32_t e = ((raw & 0x00FF00FFu) * pow3) & 0x00FF00FFu;
+    const uint32_t o = (((raw >> 8) & 0x00FF00FFu) * pow3) & 0x00FF00FFu;
+    const uint32_t u4 = (((e * 3u) >> 8) & 0x00030003u) | ((o * 3u) & 0x03000300u);
+    return int32_t(((u4 | 0x80808080u) - 0x01010101u) ^ 0x80808080u);
+}
+
+const uint GLU_REGLU = 0u, GLU_GEGLU = 1u, GLU_SWIGLU = 2u, GLU_GEGLU_ERF = 4u, GLU_GEGLU_QUICK = 5u, GLU_SWIGLU_CLAMP = 6u;
+
+float apply_glu(const float g, const float u) {
+    if (p.glu_op == GLU_REGLU) {
+        return op_relu(g) * u;
+    } else if (p.glu_op == GLU_GEGLU) {
+        return op_gelu(g) * u;
+    } else if (p.glu_op == GLU_GEGLU_ERF) {
+        return op_gelu_erf(g) * u;
+    } else if (p.glu_op == GLU_GEGLU_QUICK) {
+        return op_gelu_quick(g) * u;
+    } else if (p.glu_op == GLU_SWIGLU_CLAMP) {
+        return op_silu(min(g, p.glu_limit)) * clamp(u, -p.glu_limit, p.glu_limit);
+    }
+    return op_silu(g) * u;
+}
+
+#ifndef USE_SUBGROUP_ADD_NO_SHMEM
+shared float sh_g[NUM_ROWS][BLOCK_SIZE];
+shared float sh_u[NUM_ROWS][BLOCK_SIZE];
+#endif
+
+void main() {
+    const uint first_row = NUM_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);
+    if (first_row >= p.nrows) {
+        return;
+    }
+    const uint num_rows = min(NUM_ROWS, p.nrows - first_row);
+    const uint tid = gl_LocalInvocationID.x;
+    const uint num_blocks = p.ncols / QUANT_K_TQ1_0;
+    const uint row_stride = p.stride_a / QUANT_K_TQ1_0;
+
+    float sum_g[NUM_ROWS];
+    float sum_u[NUM_ROWS];
+    [[unroll]] for (uint r = 0u; r < NUM_ROWS; ++r) {
+        sum_g[r] = 0.0;
+        sum_u[r] = 0.0;
+    }
+
+    const uint lane       = tid & 7u;
+    const uint blk_tid    = tid >> 3u;
+    const uint blk_stride = BLOCK_SIZE >> 3u;
+    const uint32_t pow3_qh = lane == 4u ? 1u : (lane == 5u ? 3u : (lane == 6u ? 9u : 27u));
+
+    for (uint ib = blk_tid; ib < num_blocks; ib += blk_stride) {
+        const uint b_x4 = ib * 2u;
+
+        const float b_d0 = float(data_b[b_x4 + 0u].ds[0].x);
+        const float b_d1 = float(data_b[b_x4 + 0u].ds[1].x);
+        const float b_d2 = float(data_b[b_x4 + 0u].ds[2].x);
+        const float b_d3 = float(data_b[b_x4 + 0u].ds[3].x);
+        const float b_d4 = float(data_b[b_x4 + 1u].ds[0].x);
+        const float b_d5 = float(data_b[b_x4 + 1u].ds[1].x);
+        const float b_d6 = float(data_b[b_x4 + 1u].ds[2].x);
+        const float b_d7 = float(data_b[b_x4 + 1u].ds[3].x);
+
+        const int32_t b_q0 = data_b[b_x4 + 0u].qs[ 0u + lane];
+        const int32_t b_q1 = data_b[b_x4 + 0u].qs[ 8u + lane];
+        const int32_t b_q2 = data_b[b_x4 + 0u].qs[16u + lane];
+        const int32_t b_q3 = data_b[b_x4 + 0u].qs[24u + lane];
+        const int32_t b_q4 = data_b[b_x4 + 1u].qs[ 0u + lane];
+
+        int32_t b_hi0 = 0, b_hi1 = 0, b_hi2 = 0, b_hi3 = 0, b_hi4 = 0;
+        if (lane < 4u) {
+            b_hi0 = data_b[b_x4 + 1u].qs[ 8u + lane];
+            b_hi1 = data_b[b_x4 + 1u].qs[12u + lane];
+            b_hi2 = data_b[b_x4 + 1u].qs[16u + lane];
+            b_hi3 = data_b[b_x4 + 1u].qs[20u + lane];
+            b_hi4 = data_b[b_x4 + 1u].qs[24u + lane];
+        } else {
+            b_hi0 = data_b[b_x4 + 1u].qs[24u + lane];
+        }
+
+        [[unroll]] for (uint r = 0u; r < NUM_ROWS; ++r) {
+            if (r < num_rows) {
+                const uint idx = (first_row + r) * row_stride + ib;
+
+                // Gate weight
+                {
+                    const float da = float(data_gate[idx].d);
+                    const uint32_t w0 = tq1_0_load_u32(
+                        data_gate[idx].qs[lane * 2u + 0u],
+                        data_gate[idx].qs[lane * 2u + 1u]);
+                    uint32_t e0 = w0 & 0x00FF00FFu;
+                    uint32_t o0 = (w0 >> 8) & 0x00FF00FFu;
+                    float acc = 0.0;
+                    acc = fma(b_d0, float(dotPacked4x8EXT(tq1_0_step_trits(e0, o0), b_q0)), acc);
+                    acc = fma(b_d1, float(dotPacked4x8EXT(tq1_0_step_trits(e0, o0), b_q1)), acc);
+                    acc = fma(b_d2, float(dotPacked4x8EXT(tq1_0_step_trits(e0, o0), b_q2)), acc);
+                    acc = fma(b_d3, float(dotPacked4x8EXT(tq1_0_step_trits(e0, o0), b_q3)), acc);
+                    acc = fma(b_d4, float(dotPacked4x8EXT(tq1_0_step_trits(e0, o0), b_q4)), acc);
+                    if (lane < 4u) {
+                        const uint32_t w1 = tq1_0_load_u32(
+                            data_gate[idx].qs[16u + lane * 2u + 0u],
+                            data_gate[idx].qs[16u + lane * 2u + 1u]);
+                        uint32_t e1 = w1 & 0x00FF00FFu;
+                        uint32_t o1 = (w1 >> 8) & 0x00FF00FFu;
+                        const int32_t h0 = tq1_0_step_trits(e1, o1);
+                        const int32_t h1 = tq1_0_step_trits(e1, o1);
+                        const int32_t h2 = tq1_0_step_trits(e1, o1);
+                        const int32_t h3 = tq1_0_step_trits(e1, o1);
+                        const int32_t h4 = tq1_0_step_trits(e1, o1);
+                        acc = fma(b_d5, float(dotPacked4x8EXT(h0, b_hi0) + dotPacked4x8EXT(h1, b_hi1)), acc);
+                        acc = fma(b_d6, float(dotPacked4x8EXT(h2, b_hi2) + dotPacked4x8EXT(h3, b_hi3)), acc);
+                        acc = fma(b_d7, float(dotPacked4x8EXT(h4, b_hi4)), acc);
+                    } else {
+                        const uint32_t qh = tq1_0_load_u32(data_gate[idx].qh[0], data_gate[idx].qh[1]);
+                        acc = fma(b_d7, float(dotPacked4x8EXT(tq1_0_unpack4_pow3(qh, pow3_qh), b_hi0)), acc);
+                    }
+                    sum_g[r] += da * acc;
+                }
+
+                // Up weight (reusing preloaded Q8_1 activations!)
+                {
+                    const float da = float(data_up[idx].d);
+                    const uint32_t w0 = tq1_0_load_u32(
+                        data_up[idx].qs[lane * 2u + 0u],
+                        data_up[idx].qs[lane * 2u + 1u]);
+                    uint32_t e0 = w0 & 0x00FF00FFu;
+                    uint32_t o0 = (w0 >> 8) & 0x00FF00FFu;
+                    float acc = 0.0;
+                    acc = fma(b_d0, float(dotPacked4x8EXT(tq1_0_step_trits(e0, o0), b_q0)), acc);
+                    acc = fma(b_d1, float(dotPacked4x8EXT(tq1_0_step_trits(e0, o0), b_q1)), acc);
+                    acc = fma(b_d2, float(dotPacked4x8EXT(tq1_0_step_trits(e0, o0), b_q2)), acc);
+                    acc = fma(b_d3, float(dotPacked4x8EXT(tq1_0_step_trits(e0, o0), b_q3)), acc);
+                    acc = fma(b_d4, float(dotPacked4x8EXT(tq1_0_step_trits(e0, o0), b_q4)), acc);
+                    if (lane < 4u) {
+                        const uint32_t w1 = tq1_0_load_u32(
+                            data_up[idx].qs[16u + lane * 2u + 0u],
+                            data_up[idx].qs[16u + lane * 2u + 1u]);
+                        uint32_t e1 = w1 & 0x00FF00FFu;
+                        uint32_t o1 = (w1 >> 8) & 0x00FF00FFu;
+                        const int32_t h0 = tq1_0_step_trits(e1, o1);
+                        const int32_t h1 = tq1_0_step_trits(e1, o1);
+                        const int32_t h2 = tq1_0_step_trits(e1, o1);
+                        const int32_t h3 = tq1_0_step_trits(e1, o1);
+                        const int32_t h4 = tq1_0_step_trits(e1, o1);
+                        acc = fma(b_d5, float(dotPacked4x8EXT(h0, b_hi0) + dotPacked4x8EXT(h1, b_hi1)), acc);
+                        acc = fma(b_d6, float(dotPacked4x8EXT(h2, b_hi2) + dotPacked4x8EXT(h3, b_hi3)), acc);
+                        acc = fma(b_d7, float(dotPacked4x8EXT(h4, b_hi4)), acc);
+                    } else {
+                        const uint32_t qh = tq1_0_load_u32(data_up[idx].qh[0], data_up[idx].qh[1]);
+                        acc = fma(b_d7, float(dotPacked4x8EXT(tq1_0_unpack4_pow3(qh, pow3_qh), b_hi0)), acc);
+                    }
+                    sum_u[r] += da * acc;
+                }
+            }
+        }
+    }
+
+#ifdef USE_SUBGROUP_ADD_NO_SHMEM
+    [[unroll]] for (uint r = 0u; r < NUM_ROWS; ++r) {
+        if (r < num_rows) {
+            sum_g[r] = subgroupAdd(sum_g[r]);
+            sum_u[r] = subgroupAdd(sum_u[r]);
+        }
+    }
+    if (tid < num_rows) {
+        float g_val = 0.0;
+        float u_val = 0.0;
+        [[unroll]] for (uint r = 0u; r < NUM_ROWS; ++r) {
+            if (r == tid) {
+                g_val = sum_g[r];
+                u_val = sum_u[r];
+            }
+        }
+        data_d[first_row + tid] = FLOAT_TO_D(apply_glu(g_val, u_val));
+    }
+#elif defined(USE_SUBGROUP_ADD)
+    [[unroll]] for (uint r = 0u; r < NUM_ROWS; ++r) {
+        if (r < num_rows) {
+            sum_g[r] = subgroupAdd(sum_g[r]);
+            sum_u[r] = subgroupAdd(sum_u[r]);
+        }
+    }
+    if (gl_SubgroupInvocationID == 0u) {
+        [[unroll]] for (uint r = 0u; r < NUM_ROWS; ++r) {
+            sh_g[r][gl_SubgroupID] = sum_g[r];
+            sh_u[r][gl_SubgroupID] = sum_u[r];
+        }
+    }
+    barrier();
+    if (tid < num_rows) {
+        float g_val = 0.0;
+        float u_val = 0.0;
+        [[unroll]] for (uint s = 0u; s < gl_NumSubgroups; ++s) {
+            g_val += sh_g[tid][s];
+            u_val += sh_u[tid][s];
+        }
+        data_d[first_row + tid] = FLOAT_TO_D(apply_glu(g_val, u_val));
+    }
+#else
+    [[unroll]] for (uint r = 0u; r < NUM_ROWS; ++r) {
+        sh_g[r][tid] = sum_g[r];
+        sh_u[r][tid] = sum_u[r];
+    }
+    barrier();
+    [[unroll]] for (uint s = BLOCK_SIZE / 2u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            [[unroll]] for (uint r = 0u; r < NUM_ROWS; ++r) {
+                sh_g[r][tid] += sh_g[r][tid + s];
+                sh_u[r][tid] += sh_u[r][tid + s];
+            }
+        }
+        barrier();
+    }
+    if (tid < num_rows) {
+        data_d[first_row + tid] = FLOAT_TO_D(apply_glu(sh_g[tid][0], sh_u[tid][0]));
+    }
+#endif
+}

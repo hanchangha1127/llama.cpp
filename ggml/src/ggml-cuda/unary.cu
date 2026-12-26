@@ -1,5 +1,6 @@
 #include "common-context.cuh"
 #include "common-launch.cuh"
+#include "common-reduce.cuh"
 #include "unary.cuh"
 #include "convert.cuh"
 
@@ -339,6 +340,49 @@ static __global__ void unary_gated_op_kernel(const T * x, const T * g, T * dst, 
 
     ggml_cuda_pdl_sync();
     dst[i] = ggml_cuda_cast<T>(op(ggml_cuda_cast<float>(x[j0])) * ggml_cuda_cast<float>(g[j1]));
+}
+
+template <float (*op)(float), typename T>
+static __global__ void unary_gated_q8_1_kernel(
+        const T * __restrict__ x, const T * __restrict__ g, T * __restrict__ dst,
+        block_q8_1 * __restrict__ q8_out,
+        const int64_t nc, const int64_t nrows, const int64_t o0, const int64_t o1,
+        const int64_t stride_q8_blocks, const int64_t nblocks_per_row) {
+    ggml_cuda_pdl_lc();
+    const int64_t row = blockIdx.y;
+    const int64_t ib  = blockIdx.x * blockDim.y + threadIdx.y;
+    const int     tid = threadIdx.x; // 0..QK8_1-1 (32)
+    if (row >= nrows || ib >= stride_q8_blocks) {
+        return;
+    }
+    ggml_cuda_pdl_sync();
+
+    block_q8_1 * out_blk = q8_out + row * stride_q8_blocks + ib;
+    if (ib >= nblocks_per_row) {
+        out_blk->qs[tid] = 0;
+        if (tid == 0) {
+            out_blk->ds = make_half2(0.0f, 0.0f);
+        }
+        return;
+    }
+
+    const int64_t col = ib * QK8_1 + tid;
+    const int64_t j0  = row * o0 + col;
+    const int64_t j1  = (o0 == o1) ? j0 : (row * o1 + col);
+    const float raw   = op(ggml_cuda_cast<float>(x[j0])) * ggml_cuda_cast<float>(g[j1]);
+    const T cast_val  = ggml_cuda_cast<T>(raw);
+    dst[row * nc + col] = cast_val;
+
+    const float xi = ggml_cuda_cast<float>(cast_val);
+    float amax = fabsf(xi);
+    amax = warp_reduce_max<QK8_1>(amax);
+    const float d = amax / 127.0f;
+    const int8_t q = (amax != 0.0f) ? (int8_t) roundf(xi / d) : (int8_t) 0;
+    const int sum_i = warp_reduce_sum<QK8_1>((int) q);
+    out_blk->qs[tid] = q;
+    if (tid == 0) {
+        out_blk->ds = make_half2(d, d * (float) sum_i);
+    }
 }
 
 template <float (*op)(float), typename T>
@@ -750,6 +794,37 @@ static void ggml_cuda_op_unary_mul_impl(ggml_backend_cuda_context & ctx, ggml_te
     const int64_t nc = unary_src->ne[0];
     const int64_t unary_stride = unary_src->nb[1];
     const int64_t other_stride = other_src->nb[1];
+
+    // [TAG_CONVERT_SCRATCH] also write q8_1 rows when linked by graph_optimize (e.g. attn_gated -> wo)
+    ggml_tensor * scratch = ggml_cuda_convert_scratch(mul_node);
+    if (scratch != nullptr && ctx.curr_stream_no == 0 &&
+            (unary_src->type == GGML_TYPE_F32 || unary_src->type == GGML_TYPE_BF16) &&
+            ggml_is_contiguous(mul_node) && nc % QK8_1 == 0 && nc > 0 &&
+            ggml_cuda_info().devices[ctx.device].warp_size == QK8_1) {
+        const int64_t nrows = k / nc;
+        const int64_t stride_q8 = GGML_PAD(nc, MATRIX_ROW_PADDING) / QK8_1;
+        if (nrows > 0 && nrows * stride_q8 * (int64_t) sizeof(block_q8_1) <= (int64_t) ggml_nbytes(scratch)) {
+            constexpr int nwarps = 4;
+            const dim3 grid((unsigned int) ((stride_q8 + nwarps - 1) / nwarps), (unsigned int) nrows, 1);
+            const dim3 block(QK8_1, nwarps, 1);
+            const ggml_cuda_kernel_launch_params lp(grid, block, 0, stream);
+            if (unary_src->type == GGML_TYPE_BF16) {
+                ggml_cuda_kernel_launch(unary_gated_q8_1_kernel<op, nv_bfloat16>, lp,
+                    (const nv_bfloat16 *) unary_src->data, (const nv_bfloat16 *) other_src->data,
+                    (nv_bfloat16 *) mul_node->data, (block_q8_1 *) scratch->data,
+                    nc, nrows, unary_stride / sizeof(nv_bfloat16), other_stride / sizeof(nv_bfloat16),
+                    stride_q8, nc / QK8_1);
+            } else {
+                ggml_cuda_kernel_launch(unary_gated_q8_1_kernel<op, float>, lp,
+                    (const float *) unary_src->data, (const float *) other_src->data,
+                    (float *) mul_node->data, (block_q8_1 *) scratch->data,
+                    nc, nrows, unary_stride / sizeof(float), other_stride / sizeof(float),
+                    stride_q8, nc / QK8_1);
+            }
+            ctx.convert_scratch_set(scratch, nrows, GGML_TYPE_Q8_1);
+            return;
+        }
+    }
 
     if (unary_src->type == GGML_TYPE_F16) {
         unary_gated_cuda<op>((const half *) unary_src->data, (const half *) other_src->data,

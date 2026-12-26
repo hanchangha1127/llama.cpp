@@ -69,6 +69,9 @@ void ggml_vec_dot_tq1_58_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const v
 void ggml_cpu_tq1_58_cache_clear(void);
 void ggml_cpu_tq1_58_cache_invalidate_range(const void * base, size_t size);
 void ggml_cpu_tq1_58_prepare_range(const void * base, int64_t nrows, int64_t ncols);
+const void * ggml_cpu_tq1_58_lookup_range_shadow(const void * base, int64_t nrows, int64_t ncols, int * out_need_fill);
+void ggml_cpu_tq1_58_fill_range_chunk(const void * base, int64_t nrows, int64_t ncols, int ith, int nth);
+void ggml_cpu_tq1_58_mark_range_ready(const void * base, int64_t nrows, int64_t ncols);
 void ggml_cpu_tq1_58_reader_enter(void);
 void ggml_cpu_tq1_58_reader_exit(void);
 void ggml_vec_dot_fp4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);

@@ -213,6 +213,7 @@ enum vk_moe_fusion {
     VK_MOE_NONE,
     VK_MOE_GATE_UP,
     VK_MOE_DOWN_SUM,
+    VK_MOE_TQ1_0_GLU,
 };
 
 // The node sequences of the fused MoE kernels, as llama-graph builds them. The down projection and expert sum has a
@@ -992,6 +993,7 @@ struct vk_device_struct {
     vk_mat_vec_input_pipelines pipeline_dequant_mul_mat_vec_f32_bf16[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
     vk_mat_vec_pipelines pipeline_dequant_mul_mat_vec_f16[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
     vk_mat_vec_pipelines pipeline_dequant_mul_mat_vec_q8_1[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
+    vk_mat_vec_pipelines pipeline_dequant_mul_mat_vec_tq1_0_q8_1_glu[DMMV_WG_SIZE_COUNT];
     vk_mat_vec_input_pipelines pipeline_dequant_mul_mat_vec_id_f32_bf16[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
     vk_mat_vec_pipelines pipeline_dequant_mul_mat_vec_id_q8_1[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
 
@@ -1066,8 +1068,10 @@ struct vk_device_struct {
     vk_pipeline pipeline_rms_norm_mul_partials_f32;
     std::array<vk_pipeline, 3> pipeline_rms_norm_mul_rope_f32_f32;
     std::array<vk_pipeline, 3> pipeline_rms_norm_mul_rope_f32_f16;
+    std::array<vk_pipeline, 3> pipeline_rms_norm_mul_rope_f32_fp4;
     std::array<vk_pipeline, 3> pipeline_rms_norm_mul_rope_bf16_bf16;
     std::array<vk_pipeline, 3> pipeline_rms_norm_mul_rope_bf16_f16;
+    std::array<vk_pipeline, 3> pipeline_rms_norm_mul_rope_bf16_fp4;
     vk_pipeline pipeline_rms_norm_back_f32;
     vk_pipeline pipeline_l2_norm_f32;
 
@@ -1230,12 +1234,15 @@ struct vk_device_struct {
     };
     struct vk_tq1_58_shadow_entry {
         vk_buffer buf;
+        size_t offset = 0;
         size_t nbytes = 0;
         bool populated = false;
+        bool owns_buf = true;
     };
     std::mutex tq1_58_shadow_mutex;
     std::map<vk_tq1_58_shadow_key, std::shared_ptr<vk_tq1_58_shadow_entry>> tq1_58_shadow_cache;
     bool disable_tq1_58_shadow {false};
+    bool replace_tq1_58_shadow {false};
 
     ggml_backend_buffer_type buffer_type;
 

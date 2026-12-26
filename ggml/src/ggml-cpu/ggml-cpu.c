@@ -1508,13 +1508,17 @@ UseGgmlGemm1:;
     #endif
     }
 
-    if (ith == 0 && src0->type == GGML_TYPE_TQ1_58 &&
+    int64_t tq1_58_total_rows = 0;
+    if (src0->type == GGML_TYPE_TQ1_58 &&
             src0->nb[1] == ggml_row_size(GGML_TYPE_TQ1_58, src0->ne[0])) {
         if (src0->ne[2] == 1 && src0->ne[3] == 1) {
-            ggml_cpu_tq1_58_prepare_range(src0->data, src0->ne[1], src0->ne[0]);
+            tq1_58_total_rows = src0->ne[1];
         } else if (src0->nb[2] == src0->nb[1] * (size_t) src0->ne[1] &&
                    src0->nb[3] == src0->nb[2] * (size_t) src0->ne[2]) {
-            ggml_cpu_tq1_58_prepare_range(src0->data, src0->ne[1] * src0->ne[2] * src0->ne[3], src0->ne[0]);
+            tq1_58_total_rows = src0->ne[1] * src0->ne[2] * src0->ne[3];
+        }
+        if (ith == 0 && tq1_58_total_rows > 0) {
+            ggml_cpu_tq1_58_prepare_range(src0->data, tq1_58_total_rows, src0->ne[0]);
         }
     }
 
@@ -1525,30 +1529,76 @@ UseGgmlGemm1:;
 
     ggml_barrier(params->threadpool);
 
+    const void * tq1_58_shadow = NULL;
+    bool tq1_58_shadow_held = false;
+    if (tq1_58_total_rows > 0) {
+        int need_fill = 0;
+        ggml_cpu_tq1_58_reader_enter();
+        tq1_58_shadow = ggml_cpu_tq1_58_lookup_range_shadow(src0->data, tq1_58_total_rows, src0->ne[0], &need_fill);
+        if (tq1_58_shadow != NULL && need_fill) {
+            ggml_cpu_tq1_58_fill_range_chunk(src0->data, tq1_58_total_rows, src0->ne[0], ith, nth);
+        }
+        ggml_cpu_tq1_58_reader_exit();
+        ggml_barrier(params->threadpool);
+        if (ith == 0) {
+            ggml_cpu_tq1_58_reader_enter();
+            ggml_cpu_tq1_58_mark_range_ready(src0->data, tq1_58_total_rows, src0->ne[0]);
+            ggml_cpu_tq1_58_reader_exit();
+        }
+        // Pin the range for the matmul so a concurrent cache invalidation cannot
+        // free the shadow while llamafile_sgemm reads it.
+        ggml_cpu_tq1_58_reader_enter();
+        tq1_58_shadow = ggml_cpu_tq1_58_lookup_range_shadow(src0->data, tq1_58_total_rows, src0->ne[0], NULL);
+        if (tq1_58_shadow != NULL) {
+            tq1_58_shadow_held = true;
+        } else {
+            ggml_cpu_tq1_58_reader_exit();
+        }
+    }
+
 #if GGML_USE_LLAMAFILE
     if (!params->use_ref && src1->type != vec_dot_type) {
         const void* wdata = (src1->type == vec_dot_type) ? src1->data : params->wdata;
         const size_t row_size = ggml_row_size(vec_dot_type, ne10);
+        const enum ggml_type gemm_src0_type = tq1_58_shadow ? GGML_TYPE_TQ1_0 : src0->type;
+        const char * gemm_src0_base = tq1_58_shadow ? (const char *) tq1_58_shadow : (const char *) src0->data;
+        const size_t gemm_nb01 = tq1_58_shadow ? ggml_row_size(GGML_TYPE_TQ1_0, ne00) : nb01;
+        const size_t gemm_nb02 = tq1_58_shadow ? gemm_nb01 * (size_t) ne01 : nb02;
+        const size_t gemm_nb03 = tq1_58_shadow ? gemm_nb02 * (size_t) ne02 : nb03;
 
         for (int64_t i13 = 0; i13 < ne13; i13++)
             for (int64_t i12 = 0; i12 < ne12; i12++)
                 if (!llamafile_sgemm(params,
-                                     ne01, ne11, ne00/ggml_blck_size(src0->type),
-                                     (const char *)src0->data + i12/r2*nb02 + i13/r3*nb03,
-                                     nb01/ggml_type_size(src0->type),
+                                     ne01, ne11, ne00/ggml_blck_size(gemm_src0_type),
+                                     gemm_src0_base + i12/r2*gemm_nb02 + i13/r3*gemm_nb03,
+                                     gemm_nb01/ggml_type_size(gemm_src0_type),
                                      (const char *)wdata + (i12*ne11 + i13*ne12*ne11)*row_size,
                                      row_size/ggml_type_size(vec_dot_type),
                                      (char *)dst->data + i12*nb2 + i13*nb3,
                                      nb1/ggml_type_size(dst->type),
-                                     src0->type,
+                                     gemm_src0_type,
                                      vec_dot_type,
-                                     dst->type))
+                                     dst->type)) {
+                    if (tq1_58_shadow_held) {
+                        ggml_cpu_tq1_58_reader_exit();
+                        tq1_58_shadow_held = false;
+                    }
                     goto UseGgmlGemm2;
+                }
+        if (tq1_58_shadow_held) {
+            ggml_cpu_tq1_58_reader_exit();
+            tq1_58_shadow_held = false;
+        }
         ggml_compute_forward_mul_mat_scale(params, dst);
         return;
     }
 UseGgmlGemm2:;
 #endif
+
+    if (tq1_58_shadow_held) {
+        ggml_cpu_tq1_58_reader_exit();
+        tq1_58_shadow_held = false;
+    }
 
     // This is the size of the first dimension of the result, so we can iterate that way. (see the ASSERT above, these are the same numbers)
     const int64_t nr0 = ne0;

@@ -415,10 +415,16 @@ static __device__ __forceinline__ void dequantize_V_fp4(const void * GGML_CUDA_R
     if constexpr (ne == 4) {
         uint16_t q16;
         ggml_cuda_memcpy_1<2, 2>(&q16, x[ib].qs + iqs);
+#if defined(GGML_USE_HIP)
+        __builtin_amdgcn_sched_group_barrier(0x20, 1, 0);
+#endif // defined(GGML_USE_HIP)
         q8[0] = (uint8_t) (q16 & 0xFF);
         q8[1] = (uint8_t) (q16 >> 8);
     } else {
         q8[0] = x[ib].qs[iqs];
+#if defined(GGML_USE_HIP)
+        __builtin_amdgcn_sched_group_barrier(0x20, 1, 0);
+#endif // defined(GGML_USE_HIP)
     }
 
     if constexpr (std::is_same_v<T, half>) {
@@ -427,10 +433,13 @@ static __device__ __forceinline__ void dequantize_V_fp4(const void * GGML_CUDA_R
 
 #pragma unroll
         for (int l0 = 0; l0 < ne; l0 += 2) {
-            const uint8_t q = q8[l0/2];
-            const half h0 = __ushort_as_half(fp4_to_half_bits_fast(q & 0x0F));
-            const half h1 = __ushort_as_half(fp4_to_half_bits_fast(q >> 4));
-            ((half2 *) dst)[l0/2] = __hmul2(d, make_half2(h0, h1));
+            const uint32_t q = (uint32_t) q8[l0/2];
+            const uint32_t lo = (uint32_t) fp4_to_half_bits_fast(q & 0x0Fu);
+            const uint32_t hi = (uint32_t) fp4_to_half_bits_fast(q >> 4);
+            const uint32_t packed = lo | (hi << 16);
+            half2 h2;
+            memcpy(&h2, &packed, sizeof(h2));
+            ((half2 *) dst)[l0/2] = __hmul2(d, h2);
         }
 #else
         NO_DEVICE_CODE;

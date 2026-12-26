@@ -948,6 +948,7 @@ typedef struct tq1_58_range_entry {
     size_t shadow_row_bytes;
     void * shadow;
     uint32_t * ready;
+    uint32_t all_ready;
     struct tq1_58_range_entry * next;
 } tq1_58_range_entry;
 
@@ -1050,13 +1051,14 @@ static void tq1_58_row_to_tq1_0(const block_tq1_58 * src, block_tq1_0 * dst, int
     const uint32_t * digit4_lut = tq1_58_digit4_lut_get();
     for (int b = 0; b < nblocks; ++b) {
         uint32_t limbs[13];
-        for (int k = 0; k < 13; ++k) {
-            const uint8_t * p = src[b].qs + 4*k;
-            uint32_t v = (uint32_t) p[0] | ((uint32_t) p[1] << 8) | ((uint32_t) p[2] << 16);
-            if (k < 12) {
-                v |= (uint32_t) p[3] << 24;
-            }
+        for (int k = 0; k < 12; ++k) {
+            uint32_t v;
+            memcpy(&v, src[b].qs + 4*k, sizeof(v));
             limbs[k] = v;
+        }
+        {
+            const uint8_t * p = src[b].qs + 48;
+            limbs[12] = (uint32_t) p[0] | ((uint32_t) p[1] << 8) | ((uint32_t) p[2] << 16);
         }
         uint8_t codes[QK_TQ1_58];
         for (int j = 0; j < 16; ++j) {
@@ -1072,38 +1074,39 @@ static void tq1_58_row_to_tq1_0(const block_tq1_58 * src, block_tq1_0 * dst, int
                 limbs[k] = (uint32_t) q;
                 rem = (uint32_t) r;
             }
-            uint8_t * out = codes + 16*j;
+            uint32_t * out4 = (uint32_t *) (codes + 16*j);
             for (int d = 0; d < 4; ++d) {
-                const uint32_t v = digit4_lut[rem % 81u];
-                rem /= 81u;
-                out[4*d + 0] = (uint8_t) (v);
-                out[4*d + 1] = (uint8_t) (v >> 8);
-                out[4*d + 2] = (uint8_t) (v >> 16);
-                out[4*d + 3] = (uint8_t) (v >> 24);
+                // Exact division by 81 for rem < 43,046,721: floor((rem * 0x329161FAULL) >> 36)
+                const uint32_t q81 = (uint32_t) (((uint64_t) rem * 848388602ULL) >> 36);
+                const uint32_t r81 = rem - q81 * 81u;
+                rem = q81;
+                out4[d] = digit4_lut[r81];
             }
         }
 
+        // Exact division by 243 for v = q * 256 + 242 <= 62,194: floor((v * 69043u) >> 24)
         for (int m = 0; m < 32; ++m) {
-            uint32_t q = 0;
-            for (int n = 0; n < 5; ++n) {
-                q = q * 3 + codes[m + n*32];
-            }
-            dst[b].qs[m] = (uint8_t) ((q * 256 + 242) / 243);
+            const uint32_t q = (((uint32_t) codes[m +   0] * 81u
+                               + (uint32_t) codes[m +  32] * 27u
+                               + (uint32_t) codes[m +  64] *  9u
+                               + (uint32_t) codes[m +  96] *  3u
+                               + (uint32_t) codes[m + 128]) << 8) + 242u;
+            dst[b].qs[m] = (uint8_t) ((q * 69043u) >> 24);
         }
         for (int m = 0; m < 16; ++m) {
-            uint32_t q = 0;
-            for (int n = 0; n < 5; ++n) {
-                q = q * 3 + codes[160 + m + n*16];
-            }
-            dst[b].qs[32 + m] = (uint8_t) ((q * 256 + 242) / 243);
+            const uint32_t q = (((uint32_t) codes[160 + m +  0] * 81u
+                               + (uint32_t) codes[160 + m + 16] * 27u
+                               + (uint32_t) codes[160 + m + 32] *  9u
+                               + (uint32_t) codes[160 + m + 48] *  3u
+                               + (uint32_t) codes[160 + m + 64]) << 8) + 242u;
+            dst[b].qs[32 + m] = (uint8_t) ((q * 69043u) >> 24);
         }
         for (int j = 0; j < 4; ++j) {
-            uint32_t q = 0;
-            for (int m = 0; m < 4; ++m) {
-                q = q * 3 + codes[240 + j + m*4];
-            }
-            q *= 3;
-            dst[b].qh[j] = (uint8_t) ((q * 256 + 242) / 243);
+            const uint32_t q = (((uint32_t) codes[240 + j +  0] * 81u
+                               + (uint32_t) codes[240 + j +  4] * 27u
+                               + (uint32_t) codes[240 + j +  8] *  9u
+                               + (uint32_t) codes[240 + j + 12] *  3u) << 8) + 242u;
+            dst[b].qh[j] = (uint8_t) ((q * 69043u) >> 24);
         }
         dst[b].d = src[b].d;
     }
@@ -1216,16 +1219,18 @@ static inline int tq1_58_range_covers(const tq1_58_range_entry * e, uintptr_t ba
 }
 
 static void * tq1_58_range_row_ptr(tq1_58_range_entry * e, int64_t idx, const void * vx) {
-    uint32_t * state = &e->ready[idx];
-    uint32_t st = tq1_58_atomic32_load(state);
-    if (st != 2) {
-        if (st == 0 && tq1_58_atomic32_cas(state, 0, 1) == 0) {
-            tq1_58_row_to_tq1_0((const block_tq1_58 *) vx,
-                (block_tq1_0 *) ((char *) e->shadow + (size_t) idx * e->shadow_row_bytes), e->nblocks);
-            tq1_58_atomic32_store(state, 2);
-        } else {
-            while (tq1_58_atomic32_load(state) != 2) {
-                tq1_58_cpu_pause();
+    if (tq1_58_atomic32_load(&e->all_ready) == 0) {
+        uint32_t * state = &e->ready[idx];
+        uint32_t st = tq1_58_atomic32_load(state);
+        if (st != 2) {
+            if (st == 0 && tq1_58_atomic32_cas(state, 0, 1) == 0) {
+                tq1_58_row_to_tq1_0((const block_tq1_58 *) vx,
+                    (block_tq1_0 *) ((char *) e->shadow + (size_t) idx * e->shadow_row_bytes), e->nblocks);
+                tq1_58_atomic32_store(state, 2);
+            } else {
+                while (tq1_58_atomic32_load(state) != 2) {
+                    tq1_58_cpu_pause();
+                }
             }
         }
     }
@@ -1380,6 +1385,76 @@ void ggml_cpu_tq1_58_prepare_range(const void * base, int64_t nrows, int64_t nco
         }
     }
     tq1_58_writer_exit();
+}
+
+static tq1_58_range_entry * tq1_58_find_covering_range(const void * base, int64_t nrows, int64_t ncols, int64_t * out_row_offset) {
+    if (base == NULL || nrows <= 0 || ncols <= 0 || ncols % QK_TQ1_58 != 0) {
+        return NULL;
+    }
+    const int nblocks = (int) (ncols / QK_TQ1_58);
+    const size_t row_bytes = (size_t) nblocks * sizeof(block_tq1_58);
+    if ((uint64_t) nrows > SIZE_MAX / row_bytes) {
+        return NULL;
+    }
+    const uintptr_t base_addr = (uintptr_t) base;
+    const uintptr_t end_addr = base_addr + (uintptr_t) ((size_t) nrows * row_bytes);
+    if (end_addr < base_addr) {
+        return NULL;
+    }
+    tq1_58_range_entry * e = (tq1_58_range_entry *) tq1_58_atomic_load(&g_tq1_58_last_range_atomic);
+    if (!tq1_58_range_covers(e, base_addr, end_addr, nblocks)) {
+        e = NULL;
+        for (tq1_58_range_entry * cur = (tq1_58_range_entry *) tq1_58_atomic_load(&g_tq1_58_ranges_atomic);
+                cur != NULL; cur = cur->next) {
+            if (tq1_58_range_covers(cur, base_addr, end_addr, nblocks)) {
+                e = cur;
+                break;
+            }
+        }
+    }
+    if (e != NULL && out_row_offset != NULL) {
+        *out_row_offset = (int64_t) ((base_addr - e->base) / e->row_bytes);
+    }
+    return e;
+}
+
+const void * ggml_cpu_tq1_58_lookup_range_shadow(const void * base, int64_t nrows, int64_t ncols, int * out_need_fill) {
+    int64_t row_off = 0;
+    tq1_58_range_entry * e = tq1_58_find_covering_range(base, nrows, ncols, &row_off);
+    if (e == NULL) {
+        if (out_need_fill != NULL) {
+            *out_need_fill = 0;
+        }
+        return NULL;
+    }
+    if (out_need_fill != NULL) {
+        *out_need_fill = (tq1_58_atomic32_load(&e->all_ready) == 0) ? 1 : 0;
+    }
+    return (const char *) e->shadow + (size_t) row_off * e->shadow_row_bytes;
+}
+
+void ggml_cpu_tq1_58_fill_range_chunk(const void * base, int64_t nrows, int64_t ncols, int ith, int nth) {
+    if (nth <= 0 || ith < 0 || ith >= nth) {
+        return;
+    }
+    tq1_58_range_entry * e = tq1_58_find_covering_range(base, nrows, ncols, NULL);
+    if (e == NULL || tq1_58_atomic32_load(&e->all_ready) != 0) {
+        return;
+    }
+    const int64_t total = e->nrows;
+    const int64_t r0 = (total * ith) / nth;
+    const int64_t r1 = (total * (ith + 1)) / nth;
+    for (int64_t r = r0; r < r1; ++r) {
+        const void * vx = (const char *) e->base + (size_t) r * e->row_bytes;
+        (void) tq1_58_range_row_ptr(e, r, vx);
+    }
+}
+
+void ggml_cpu_tq1_58_mark_range_ready(const void * base, int64_t nrows, int64_t ncols) {
+    tq1_58_range_entry * e = tq1_58_find_covering_range(base, nrows, ncols, NULL);
+    if (e != NULL) {
+        tq1_58_atomic32_store(&e->all_ready, 1);
+    }
 }
 
 void ggml_cpu_tq1_58_cache_clear(void) {

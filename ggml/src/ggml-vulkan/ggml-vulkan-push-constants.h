@@ -95,6 +95,14 @@ struct vk_mat_vec_push_constants {
     uint32_t broadcast3;
 };
 
+struct vk_mat_vec_tq1_glu_push_constants {
+    uint32_t ncols;
+    uint32_t nrows;
+    uint32_t stride_a;
+    uint32_t glu_op;
+    float    glu_limit;
+};
+
 struct vk_mat_vec_p021_push_constants {
     uint32_t ncols_x;
     uint32_t nrows_x;

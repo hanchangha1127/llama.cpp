@@ -1,0 +1,217 @@
+#version 450
+
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_integer_dot_product : require
+
+#define MMQ
+#define B_TYPE block_q8_1_x4
+
+#include "mul_mat_vec_base.glsl"
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+// Single-pass TQ1_0 x Q8_1 matvec using dotPacked4x8EXT:
+// Each block_tq1_0 (256 weights = 2 block_q8_1_x4) is processed by 8 lanes.
+// Every qs/qh byte is read ONCE and unpacked sequentially via running *3 recurrence,
+// eliminating the 5x redundant weight reads and 16x redundant scale loads of the
+// generic K_PER_ITER=16 mul_mat_vecq path.
+
+uint32_t tq1_0_load_u32(const uint16_t lo, const uint16_t hi) {
+    return uint32_t(lo) | (uint32_t(hi) << 16u);
+}
+
+int32_t tq1_0_step_trits(inout uint32_t e, inout uint32_t o) {
+    e *= 3u;
+    o *= 3u;
+    const uint32_t u4 = ((e >> 8) & 0x00030003u) | (o & 0x03000300u);
+    e &= 0x00FF00FFu;
+    o &= 0x00FF00FFu;
+    return int32_t(((u4 | 0x80808080u) - 0x01010101u) ^ 0x80808080u);
+}
+
+int32_t tq1_0_unpack4_pow3(const uint32_t raw, const uint32_t pow3) {
+    const uint32_t e = ((raw & 0x00FF00FFu) * pow3) & 0x00FF00FFu;
+    const uint32_t o = (((raw >> 8) & 0x00FF00FFu) * pow3) & 0x00FF00FFu;
+    const uint32_t u4 = (((e * 3u) >> 8) & 0x00030003u) | ((o * 3u) & 0x03000300u);
+    return int32_t(((u4 | 0x80808080u) - 0x01010101u) ^ 0x80808080u);
+}
+
+void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
+    uint a_offset, b_offset, d_offset;
+    get_offsets(a_offset, b_offset, d_offset);
+
+    const uint num_blocks_per_row = p.ncols / QUANT_K;
+    const uint row_stride = p.stride_a / QUANT_K;
+    const uint tid = gl_LocalInvocationID.x;
+
+    FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
+    [[unroll]] for (uint j = 0u; j < NUM_COLS; ++j) {
+        [[unroll]] for (uint r = 0u; r < NUM_ROWS; ++r) {
+            temp[j][r] = FLOAT_TYPE(0.0);
+        }
+    }
+
+    const uint lane       = tid & 7u;
+    const uint blk_tid    = tid >> 3u;
+    const uint blk_stride = BLOCK_SIZE >> 3u;
+    const uint32_t pow3_qh = lane == 4u ? 1u : (lane == 5u ? 3u : (lane == 6u ? 9u : 27u));
+
+    for (uint ib = blk_tid; ib < num_blocks_per_row; ib += blk_stride) {
+        if (NUM_COLS == 1u) {
+            // Single-token TG path: preload Q8_1 block ONCE and reuse across all NUM_ROWS.
+            const uint b_x4 = (b_offset >> 7u) + ib * 2u;
+
+            const float b_d0 = float(data_b[b_x4 + 0u].ds[0].x);
+            const float b_d1 = float(data_b[b_x4 + 0u].ds[1].x);
+            const float b_d2 = float(data_b[b_x4 + 0u].ds[2].x);
+            const float b_d3 = float(data_b[b_x4 + 0u].ds[3].x);
+            const float b_d4 = float(data_b[b_x4 + 1u].ds[0].x);
+            const float b_d5 = float(data_b[b_x4 + 1u].ds[1].x);
+            const float b_d6 = float(data_b[b_x4 + 1u].ds[2].x);
+            const float b_d7 = float(data_b[b_x4 + 1u].ds[3].x);
+
+            const int32_t b_q0 = data_b[b_x4 + 0u].qs[ 0u + lane];
+            const int32_t b_q1 = data_b[b_x4 + 0u].qs[ 8u + lane];
+            const int32_t b_q2 = data_b[b_x4 + 0u].qs[16u + lane];
+            const int32_t b_q3 = data_b[b_x4 + 0u].qs[24u + lane];
+            const int32_t b_q4 = data_b[b_x4 + 1u].qs[ 0u + lane];
+
+            int32_t b_hi0 = 0, b_hi1 = 0, b_hi2 = 0, b_hi3 = 0, b_hi4 = 0;
+            if (lane < 4u) {
+                b_hi0 = data_b[b_x4 + 1u].qs[ 8u + lane];
+                b_hi1 = data_b[b_x4 + 1u].qs[12u + lane];
+                b_hi2 = data_b[b_x4 + 1u].qs[16u + lane];
+                b_hi3 = data_b[b_x4 + 1u].qs[20u + lane];
+                b_hi4 = data_b[b_x4 + 1u].qs[24u + lane];
+            } else {
+                b_hi0 = data_b[b_x4 + 1u].qs[24u + lane];
+            }
+
+            [[unroll]] for (uint r = 0u; r < NUM_ROWS; ++r) {
+                if (r < num_rows) {
+                    const uint idx_a = a_offset + (first_row + r) * row_stride + ib;
+                    const float da = float(data_a_packed16[idx_a].d);
+
+                    const uint32_t w0 = tq1_0_load_u32(
+                        data_a_packed16[idx_a].qs[lane * 2u + 0u],
+                        data_a_packed16[idx_a].qs[lane * 2u + 1u]);
+                    uint32_t e0 = w0 & 0x00FF00FFu;
+                    uint32_t o0 = (w0 >> 8) & 0x00FF00FFu;
+
+                    float acc = 0.0;
+                    acc = fma(b_d0, float(dotPacked4x8EXT(tq1_0_step_trits(e0, o0), b_q0)), acc);
+                    acc = fma(b_d1, float(dotPacked4x8EXT(tq1_0_step_trits(e0, o0), b_q1)), acc);
+                    acc = fma(b_d2, float(dotPacked4x8EXT(tq1_0_step_trits(e0, o0), b_q2)), acc);
+                    acc = fma(b_d3, float(dotPacked4x8EXT(tq1_0_step_trits(e0, o0), b_q3)), acc);
+                    acc = fma(b_d4, float(dotPacked4x8EXT(tq1_0_step_trits(e0, o0), b_q4)), acc);
+
+                    if (lane < 4u) {
+                        const uint32_t w1 = tq1_0_load_u32(
+                            data_a_packed16[idx_a].qs[16u + lane * 2u + 0u],
+                            data_a_packed16[idx_a].qs[16u + lane * 2u + 1u]);
+                        uint32_t e1 = w1 & 0x00FF00FFu;
+                        uint32_t o1 = (w1 >> 8) & 0x00FF00FFu;
+                        const int32_t h0 = tq1_0_step_trits(e1, o1);
+                        const int32_t h1 = tq1_0_step_trits(e1, o1);
+                        const int32_t h2 = tq1_0_step_trits(e1, o1);
+                        const int32_t h3 = tq1_0_step_trits(e1, o1);
+                        const int32_t h4 = tq1_0_step_trits(e1, o1);
+                        acc = fma(b_d5, float(dotPacked4x8EXT(h0, b_hi0) + dotPacked4x8EXT(h1, b_hi1)), acc);
+                        acc = fma(b_d6, float(dotPacked4x8EXT(h2, b_hi2) + dotPacked4x8EXT(h3, b_hi3)), acc);
+                        acc = fma(b_d7, float(dotPacked4x8EXT(h4, b_hi4)), acc);
+                    } else {
+                        const uint32_t qh = tq1_0_load_u32(
+                            data_a_packed16[idx_a].qh[0],
+                            data_a_packed16[idx_a].qh[1]);
+                        const int32_t th = tq1_0_unpack4_pow3(qh, pow3_qh);
+                        acc = fma(b_d7, float(dotPacked4x8EXT(th, b_hi0)), acc);
+                    }
+                    temp[0][r] += FLOAT_TYPE(da * acc);
+                }
+            }
+        } else {
+            // Multi-column path: decode each weight block ONCE per row and reuse across all NUM_COLS.
+            [[unroll]] for (uint r = 0u; r < NUM_ROWS; ++r) {
+                if (r < num_rows) {
+                    const uint idx_a = a_offset + (first_row + r) * row_stride + ib;
+                    const float da = float(data_a_packed16[idx_a].d);
+
+                    const uint32_t w0 = tq1_0_load_u32(
+                        data_a_packed16[idx_a].qs[lane * 2u + 0u],
+                        data_a_packed16[idx_a].qs[lane * 2u + 1u]);
+                    uint32_t e0 = w0 & 0x00FF00FFu;
+                    uint32_t o0 = (w0 >> 8) & 0x00FF00FFu;
+                    const int32_t t0 = tq1_0_step_trits(e0, o0);
+                    const int32_t t1 = tq1_0_step_trits(e0, o0);
+                    const int32_t t2 = tq1_0_step_trits(e0, o0);
+                    const int32_t t3 = tq1_0_step_trits(e0, o0);
+                    const int32_t t4 = tq1_0_step_trits(e0, o0);
+
+                    if (lane < 4u) {
+                        const uint32_t w1 = tq1_0_load_u32(
+                            data_a_packed16[idx_a].qs[16u + lane * 2u + 0u],
+                            data_a_packed16[idx_a].qs[16u + lane * 2u + 1u]);
+                        uint32_t e1 = w1 & 0x00FF00FFu;
+                        uint32_t o1 = (w1 >> 8) & 0x00FF00FFu;
+                        const int32_t h0 = tq1_0_step_trits(e1, o1);
+                        const int32_t h1 = tq1_0_step_trits(e1, o1);
+                        const int32_t h2 = tq1_0_step_trits(e1, o1);
+                        const int32_t h3 = tq1_0_step_trits(e1, o1);
+                        const int32_t h4 = tq1_0_step_trits(e1, o1);
+
+                        [[unroll]] for (uint j = 0u; j < NUM_COLS; ++j) {
+                            const uint b_x4 = ((j * p.batch_stride_b + b_offset) >> 7u) + ib * 2u;
+                            float acc = 0.0;
+                            acc = fma(float(data_b[b_x4 + 0u].ds[0].x), float(dotPacked4x8EXT(t0, data_b[b_x4 + 0u].qs[ 0u + lane])), acc);
+                            acc = fma(float(data_b[b_x4 + 0u].ds[1].x), float(dotPacked4x8EXT(t1, data_b[b_x4 + 0u].qs[ 8u + lane])), acc);
+                            acc = fma(float(data_b[b_x4 + 0u].ds[2].x), float(dotPacked4x8EXT(t2, data_b[b_x4 + 0u].qs[16u + lane])), acc);
+                            acc = fma(float(data_b[b_x4 + 0u].ds[3].x), float(dotPacked4x8EXT(t3, data_b[b_x4 + 0u].qs[24u + lane])), acc);
+                            acc = fma(float(data_b[b_x4 + 1u].ds[0].x), float(dotPacked4x8EXT(t4, data_b[b_x4 + 1u].qs[ 0u + lane])), acc);
+                            acc = fma(float(data_b[b_x4 + 1u].ds[1].x),
+                                      float(dotPacked4x8EXT(h0, data_b[b_x4 + 1u].qs[ 8u + lane]) +
+                                            dotPacked4x8EXT(h1, data_b[b_x4 + 1u].qs[12u + lane])), acc);
+                            acc = fma(float(data_b[b_x4 + 1u].ds[2].x),
+                                      float(dotPacked4x8EXT(h2, data_b[b_x4 + 1u].qs[16u + lane]) +
+                                            dotPacked4x8EXT(h3, data_b[b_x4 + 1u].qs[20u + lane])), acc);
+                            acc = fma(float(data_b[b_x4 + 1u].ds[3].x),
+                                      float(dotPacked4x8EXT(h4, data_b[b_x4 + 1u].qs[24u + lane])), acc);
+                            temp[j][r] += FLOAT_TYPE(da * acc);
+                        }
+                    } else {
+                        const uint32_t qh = tq1_0_load_u32(
+                            data_a_packed16[idx_a].qh[0],
+                            data_a_packed16[idx_a].qh[1]);
+                        const int32_t th = tq1_0_unpack4_pow3(qh, pow3_qh);
+
+                        [[unroll]] for (uint j = 0u; j < NUM_COLS; ++j) {
+                            const uint b_x4 = ((j * p.batch_stride_b + b_offset) >> 7u) + ib * 2u;
+                            float acc = 0.0;
+                            acc = fma(float(data_b[b_x4 + 0u].ds[0].x), float(dotPacked4x8EXT(t0, data_b[b_x4 + 0u].qs[ 0u + lane])), acc);
+                            acc = fma(float(data_b[b_x4 + 0u].ds[1].x), float(dotPacked4x8EXT(t1, data_b[b_x4 + 0u].qs[ 8u + lane])), acc);
+                            acc = fma(float(data_b[b_x4 + 0u].ds[2].x), float(dotPacked4x8EXT(t2, data_b[b_x4 + 0u].qs[16u + lane])), acc);
+                            acc = fma(float(data_b[b_x4 + 0u].ds[3].x), float(dotPacked4x8EXT(t3, data_b[b_x4 + 0u].qs[24u + lane])), acc);
+                            acc = fma(float(data_b[b_x4 + 1u].ds[0].x), float(dotPacked4x8EXT(t4, data_b[b_x4 + 1u].qs[ 0u + lane])), acc);
+                            acc = fma(float(data_b[b_x4 + 1u].ds[3].x), float(dotPacked4x8EXT(th, data_b[b_x4 + 1u].qs[24u + lane])), acc);
+                            temp[j][r] += FLOAT_TYPE(da * acc);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    reduce_result(temp, d_offset, first_row, num_rows, tid);
+}
+
+void main() {
+    const uint first_row = NUM_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);
+
+    if (first_row + NUM_ROWS <= p.stride_d) {
+        compute_outputs(first_row, NUM_ROWS);
+    } else {
+        if (first_row >= p.stride_d) {
+            return;
+        }
+        compute_outputs(first_row, p.stride_d - first_row);
+    }
+}

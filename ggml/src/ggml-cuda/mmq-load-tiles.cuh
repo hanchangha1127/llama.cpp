@@ -161,10 +161,12 @@ template <ggml_type type, int J, bool fallback, bool has_fusion> static __device
         }
     }
 
+    constexpr int scale_rows_per_warp = warp_size / scale_entries_per_block;
     const int ksx = threadIdx.x % scale_entries_per_block;
+    const int scale_row_in_warp = threadIdx.x / scale_entries_per_block;
 #pragma unroll
-    for (int i0 = 0; i0 < I; i0 += nwarps) {
-        int i = i0 + threadIdx.y;
+    for (int i0 = 0; i0 < I; i0 += nwarps * scale_rows_per_warp) {
+        int i = i0 + threadIdx.y * scale_rows_per_warp + scale_row_in_warp;
         if (fallback) {
             i = min(i, i_max);
         }
