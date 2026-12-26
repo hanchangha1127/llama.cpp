@@ -927,6 +927,106 @@ static int test_tq1_58_cpu_range_cache(bool verbose) {
         }
     }
 
+    // Growing range at the same base address: register a 2-row prefix view first,
+    // then compute the full 4-row tensor and verify all 4 rows + mutation of row 3.
+    {
+        ggml_init_params vp = { 16 * 1024 * 1024, nullptr, true };
+        ggml_context * vctx = ggml_init(vp);
+        ggml_tensor * v_src1 = ggml_new_tensor_2d(vctx, GGML_TYPE_F32, n, 1);
+        ggml_tensor * v_src0 = ggml_new_tensor_2d(vctx, GGML_TYPE_TQ1_58, n, nrows);
+        ggml_tensor * v_prefix = ggml_view_2d(vctx, v_src0, n, 2, row_bytes, 0);
+        ggml_tensor * v_sub    = ggml_view_2d(vctx, v_src0, n, 2, row_bytes, row_bytes);
+        ggml_tensor * v_dst_pre  = ggml_mul_mat(vctx, v_prefix, v_src1);
+        ggml_tensor * v_dst_full = ggml_mul_mat(vctx, v_src0,   v_src1);
+        ggml_tensor * v_dst_sub  = ggml_mul_mat(vctx, v_sub,    v_src1);
+
+        ggml_cgraph * gf_pre  = ggml_new_graph(vctx);
+        ggml_cgraph * gf_full = ggml_new_graph(vctx);
+        ggml_cgraph * gf_sub  = ggml_new_graph(vctx);
+        ggml_build_forward_expand(gf_pre,  v_dst_pre);
+        ggml_build_forward_expand(gf_full, v_dst_full);
+        ggml_build_forward_expand(gf_sub,  v_dst_sub);
+
+        ggml_backend_buffer_t vbuf = ggml_backend_alloc_ctx_tensors(vctx, backend);
+        ggml_backend_tensor_set(v_src1, yf.data(), 0, ggml_nbytes(v_src1));
+        ggml_backend_tensor_set(v_src0, rows.data(), 0, ggml_nbytes(v_src0));
+
+        // 1. Register small prefix [0..1] first
+        std::vector<float> out2(2), out4(nrows);
+        ggml_backend_graph_compute(backend, gf_pre);
+        ggml_backend_tensor_get(v_dst_pre, out2.data(), 0, ggml_nbytes(v_dst_pre));
+        if (std::fabs(out2[0] - ref[0]) > tol || std::fabs(out2[1] - ref[1]) > tol) {
+            failed = true;
+        }
+        // 2. Grow to full [0..3] at the same base address
+        ggml_backend_graph_compute(backend, gf_full);
+        ggml_backend_tensor_get(v_dst_full, out4.data(), 0, ggml_nbytes(v_dst_full));
+        for (int r = 0; r < nrows; ++r) {
+            if (std::fabs(out4[r] - ref[r]) > tol) {
+                failed = true;
+            }
+        }
+        // 3. Aligned sub-view [1..2] inside full range must reuse without corruption
+        ggml_backend_graph_compute(backend, gf_sub);
+        ggml_backend_tensor_get(v_dst_sub, out2.data(), 0, ggml_nbytes(v_dst_sub));
+        if (std::fabs(out2[0] - ref[1]) > tol || std::fabs(out2[1] - ref[2]) > tol) {
+            failed = true;
+        }
+        // 4. Mutate row 3 (outside the original 2-row prefix) and row 1 (inside sub-view)
+        ggml_backend_tensor_set(v_src0, alt.data(), (size_t) 3 * row_bytes, row_bytes);
+        ggml_backend_graph_compute(backend, gf_full);
+        ggml_backend_tensor_get(v_dst_full, out4.data(), 0, ggml_nbytes(v_dst_full));
+        if (std::fabs(out4[3] - alt_ref) > tol) {
+            failed = true;
+        }
+        ggml_backend_tensor_set(v_src0, alt.data(), (size_t) 1 * row_bytes, row_bytes);
+        ggml_backend_graph_compute(backend, gf_sub);
+        ggml_backend_tensor_get(v_dst_sub, out2.data(), 0, ggml_nbytes(v_dst_sub));
+        if (std::fabs(out2[0] - alt_ref) > tol || std::fabs(out2[1] - ref[2]) > tol) {
+            failed = true;
+        }
+
+        ggml_backend_buffer_free(vbuf);
+        ggml_free(vctx);
+    }
+
+    // Separate clean ctx for mul_mat_id range cache test (2 experts x nrows)
+    {
+        ggml_init_params mp = { 16 * 1024 * 1024, nullptr, true };
+        ggml_context * mctx = ggml_init(mp);
+        ggml_tensor * id_src0 = ggml_new_tensor_3d(mctx, GGML_TYPE_TQ1_58, n, nrows, 2);
+        ggml_tensor * id_src1 = ggml_new_tensor_3d(mctx, GGML_TYPE_F32, n, 1, 1);
+        ggml_tensor * id_ids  = ggml_new_tensor_2d(mctx, GGML_TYPE_I32, 2, 1);
+        ggml_tensor * id_dst  = ggml_mul_mat_id(mctx, id_src0, id_src1, id_ids);
+        ggml_cgraph * gf_id   = ggml_new_graph(mctx);
+        ggml_build_forward_expand(gf_id, id_dst);
+
+        ggml_backend_buffer_t mbuf = ggml_backend_alloc_ctx_tensors(mctx, backend);
+        std::vector<uint8_t> experts(2 * (size_t) nrows * row_bytes);
+        memcpy(experts.data(), rows.data(), (size_t) nrows * row_bytes);
+        memcpy(experts.data() + (size_t) nrows * row_bytes, rows.data(), (size_t) nrows * row_bytes);
+        memcpy(experts.data() + ((size_t) nrows + 1) * row_bytes, alt.data(), row_bytes);
+        const int32_t ids_data[2] = { 0, 1 };
+        ggml_backend_tensor_set(id_src0, experts.data(), 0, ggml_nbytes(id_src0));
+        ggml_backend_tensor_set(id_src1, yf.data(), 0, ggml_nbytes(id_src1));
+        ggml_backend_tensor_set(id_ids,  ids_data,  0, ggml_nbytes(id_ids));
+
+        std::vector<float> id_out(2 * nrows);
+        ggml_backend_graph_compute(backend, gf_id);
+        ggml_backend_tensor_get(id_dst, id_out.data(), 0, ggml_nbytes(id_dst));
+        for (int r = 0; r < nrows; ++r) {
+            if (std::fabs(id_out[r] - ref[r]) > tol) {
+                failed = true;
+            }
+            const float exp1 = (r == 1) ? alt_ref : ref[r];
+            if (std::fabs(id_out[nrows + r] - exp1) > tol) {
+                failed = true;
+            }
+        }
+        ggml_backend_buffer_free(mbuf);
+        ggml_free(mctx);
+    }
+
     ggml_backend_buffer_free(buf);
     ggml_backend_free(backend);
     ggml_free(ctx);

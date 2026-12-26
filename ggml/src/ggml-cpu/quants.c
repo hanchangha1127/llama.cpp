@@ -696,7 +696,54 @@ void ggml_vec_dot_fp4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void
     const block_fp4 * GGML_RESTRICT x = vx;
     const block_q8_0 * GGML_RESTRICT y = vy;
 
-#if defined(__AVX2__)
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__)
+    const __m256i lut256  = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *) kvalues_fp4));
+    const __m256i m4b     = _mm256_set1_epi8(0x0F);
+    const __m512i zero512 = _mm512_setzero_si512();
+#if !defined(__AVX512VNNI__)
+    const __m512i mone512 = _mm512_set1_epi16(1);
+#endif
+    __m512 acc = _mm512_setzero_ps();
+
+    for (int i = 0; i < nb; ++i) {
+        const __m256i qx     = _mm256_loadu_si256((const __m256i *) x[i].qs);
+        const __m256i lo_nib = _mm256_and_si256(qx, m4b);
+        const __m256i hi_nib = _mm256_and_si256(_mm256_srli_epi16(qx, 4), m4b);
+        const __m256i lo_val = _mm256_shuffle_epi8(lut256, lo_nib);
+        const __m256i hi_val = _mm256_shuffle_epi8(lut256, hi_nib);
+        const __m256i ilo    = _mm256_unpacklo_epi8(lo_val, hi_val);
+        const __m256i ihi    = _mm256_unpackhi_epi8(lo_val, hi_val);
+        const __m512i w_raw  = _mm512_inserti64x4(_mm512_castsi256_si512(ilo), ihi, 1);
+        const __m512i w      = _mm512_shuffle_i64x2(w_raw, w_raw, _MM_SHUFFLE(3, 1, 2, 0));
+
+        const __m512i yv = _mm512_inserti64x4(
+            _mm512_castsi256_si512(_mm256_loadu_si256((const __m256i *) y[2*i + 0].qs)),
+            _mm256_loadu_si256((const __m256i *) y[2*i + 1].qs), 1);
+
+        const __mmask64 neg_mask = _mm512_movepi8_mask(w);
+        const __m512i aw = _mm512_abs_epi8(w);
+        const __m512i sy = _mm512_mask_sub_epi8(yv, neg_mask, zero512, yv);
+#if defined(__AVX512VNNI__)
+        const __m512i p32 = _mm512_dpbusd_epi32(zero512, aw, sy);
+#else
+        const __m512i p32 = _mm512_madd_epi16(_mm512_maddubs_epi16(aw, sy), mone512);
+#endif
+
+        const float dx = GGML_CPU_FP16_TO_FP32(x[i].d) * 0.5f;
+        const __m256 d0 = _mm256_set1_ps(dx * GGML_CPU_FP16_TO_FP32(y[2*i + 0].d));
+        const __m256 d1 = _mm256_set1_ps(dx * GGML_CPU_FP16_TO_FP32(y[2*i + 1].d));
+        const __m512 d01 = _mm512_insertf32x8(_mm512_castps256_ps512(d0), d1, 1);
+        acc = _mm512_fmadd_ps(d01, _mm512_cvtepi32_ps(p32), acc);
+    }
+
+    const __m256 sum8 = _mm256_add_ps(_mm512_castps512_ps256(acc), _mm512_extractf32x8_ps(acc, 1));
+    const __m128 lo4 = _mm256_castps256_ps128(sum8);
+    const __m128 hi4 = _mm256_extractf128_ps(sum8, 1);
+    __m128 sum4 = _mm_add_ps(lo4, hi4);
+    sum4 = _mm_add_ps(sum4, _mm_movehl_ps(sum4, sum4));
+    sum4 = _mm_add_ss(sum4, _mm_shuffle_ps(sum4, sum4, 1));
+    *s = _mm_cvtss_f32(sum4);
+#elif defined(__AVX2__)
     const __m256i lut256 = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *) kvalues_fp4));
     const __m256i m4b    = _mm256_set1_epi8(0x0F);
     const __m256i mone   = _mm256_set1_epi16(1);
@@ -850,7 +897,8 @@ static uint32_t tq1_58_atomic32_load(const volatile uint32_t * p) {
     return __atomic_load_n(p, __ATOMIC_ACQUIRE);
 }
 static uint32_t tq1_58_atomic32_cas(volatile uint32_t * p, uint32_t expected, uint32_t desired) {
-    return __atomic_compare_exchange_n(p, &expected, desired, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) ? expected : __atomic_load_n(p, __ATOMIC_ACQUIRE);
+    (void) __atomic_compare_exchange_n(p, &expected, desired, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    return expected;
 }
 static void tq1_58_atomic32_store(volatile uint32_t * p, uint32_t value) {
     __atomic_store_n(p, value, __ATOMIC_RELEASE);
@@ -894,7 +942,7 @@ static uint32_t g_tq1_58_digit4_lut[81];
 typedef struct tq1_58_range_entry {
     uintptr_t base;
     uintptr_t end;
-    int nrows;
+    int64_t nrows;
     int nblocks;
     size_t row_bytes;
     size_t shadow_row_bytes;
@@ -907,12 +955,12 @@ typedef struct {
     uint64_t gen;
     tq1_58_range_entry * entry;
     uintptr_t last_vx;
-    int last_idx;
+    int64_t last_idx;
     size_t row_bytes;
 } tq1_58_tls_range_t;
 
-static tq1_58_range_entry * g_tq1_58_ranges = NULL;
-static tq1_58_range_entry * g_tq1_58_last_range = NULL;
+static tq1_58_atomic_t g_tq1_58_ranges_atomic = 0;
+static tq1_58_atomic_t g_tq1_58_last_range_atomic = 0;
 static tq1_58_atomic_t g_tq1_58_cache_gen = 1;
 static GGML_TQ1_58_TLS tq1_58_tls_range_t g_tq1_58_tls_range = {0};
 static GGML_TQ1_58_TLS int g_tq1_58_reader_depth = 0;
@@ -1159,7 +1207,15 @@ static inline int tq1_58_range_contains(const tq1_58_range_entry * e, uintptr_t 
     return addr >= e->base && addr < e->end && e->nblocks == nblocks;
 }
 
-static void * tq1_58_range_row_ptr(tq1_58_range_entry * e, int idx, const void * vx) {
+static inline int tq1_58_range_covers(const tq1_58_range_entry * e, uintptr_t base_addr, uintptr_t end_addr, int nblocks) {
+    return e != NULL
+        && e->nblocks == nblocks
+        && base_addr >= e->base
+        && end_addr <= e->end
+        && ((base_addr - e->base) % e->row_bytes) == 0;
+}
+
+static void * tq1_58_range_row_ptr(tq1_58_range_entry * e, int64_t idx, const void * vx) {
     uint32_t * state = &e->ready[idx];
     uint32_t st = tq1_58_atomic32_load(state);
     if (st != 2) {
@@ -1185,9 +1241,9 @@ static void * tq1_58_get_tq1_0_range_row(const void * vx, int n, int * found) {
     if (cache->entry != NULL && cache->gen == gen && tq1_58_range_contains(cache->entry, addr, nblocks)) {
         e = cache->entry;
     } else {
-        e = g_tq1_58_last_range;
+        e = (tq1_58_range_entry *) tq1_58_atomic_load(&g_tq1_58_last_range_atomic);
         if (e == NULL || !tq1_58_range_contains(e, addr, nblocks)) {
-            for (e = g_tq1_58_ranges; e != NULL; e = e->next) {
+            for (e = (tq1_58_range_entry *) tq1_58_atomic_load(&g_tq1_58_ranges_atomic); e != NULL; e = e->next) {
                 if (tq1_58_range_contains(e, addr, nblocks)) {
                     break;
                 }
@@ -1203,7 +1259,7 @@ static void * tq1_58_get_tq1_0_range_row(const void * vx, int n, int * found) {
         cache->last_vx = 0;
         cache->last_idx = -1;
     }
-    int idx;
+    int64_t idx;
     if (cache->last_idx >= 0 && addr == cache->last_vx + e->row_bytes) {
         idx = cache->last_idx + 1;
     } else {
@@ -1212,7 +1268,7 @@ static void * tq1_58_get_tq1_0_range_row(const void * vx, int n, int * found) {
             *found = 0;
             return NULL;
         }
-        idx = (int) (off / e->row_bytes);
+        idx = (int64_t) (off / e->row_bytes);
     }
     if (idx < 0 || idx >= e->nrows) {
         *found = 0;
@@ -1231,28 +1287,66 @@ void ggml_cpu_tq1_58_prepare_range(const void * base, int64_t nrows, int64_t nco
     const int nblocks = (int) (ncols / QK_TQ1_58);
     const size_t row_bytes = (size_t) nblocks * sizeof(block_tq1_58);
     const size_t shadow_row_bytes = (size_t) nblocks * sizeof(block_tq1_0);
+    if ((uint64_t) nrows > SIZE_MAX / row_bytes || (uint64_t) nrows > SIZE_MAX / shadow_row_bytes) {
+        return;
+    }
     const uintptr_t base_addr = (uintptr_t) base;
-    const uintptr_t end_addr = base_addr + (uintptr_t) nrows * row_bytes;
+    const uintptr_t end_addr = base_addr + (uintptr_t) ((size_t) nrows * row_bytes);
     if (end_addr < base_addr) {
         return;
     }
 
+    // Lock-free reader fast path: avoid writer stop-the-world on steady-state repeated calls
+    // and reuse existing ranges for exact matches or aligned sub-views.
+    const int rslot = tq1_58_reader_enter();
+    tq1_58_range_entry * last = (tq1_58_range_entry *) tq1_58_atomic_load(&g_tq1_58_last_range_atomic);
+    if (tq1_58_range_covers(last, base_addr, end_addr, nblocks)) {
+        tq1_58_reader_exit(rslot);
+        return;
+    }
+    for (tq1_58_range_entry * cur = (tq1_58_range_entry *) tq1_58_atomic_load(&g_tq1_58_ranges_atomic);
+            cur != NULL; cur = cur->next) {
+        if (tq1_58_range_covers(cur, base_addr, end_addr, nblocks)) {
+            tq1_58_atomic_store(&g_tq1_58_last_range_atomic, (uintptr_t) cur);
+            tq1_58_reader_exit(rslot);
+            return;
+        }
+    }
+    tq1_58_reader_exit(rslot);
+
     tq1_58_writer_enter();
-    tq1_58_range_entry * e = g_tq1_58_ranges;
-    while (e != NULL) {
-        if (e->base == base_addr) {
-            g_tq1_58_last_range = e;
+    tq1_58_range_entry * head = (tq1_58_range_entry *) tq1_58_atomic_load(&g_tq1_58_ranges_atomic);
+    for (tq1_58_range_entry * cur = head; cur != NULL; cur = cur->next) {
+        if (tq1_58_range_covers(cur, base_addr, end_addr, nblocks)) {
+            tq1_58_atomic_store(&g_tq1_58_last_range_atomic, (uintptr_t) cur);
             tq1_58_writer_exit();
             return;
         }
-        e = e->next;
     }
 
-    e = (tq1_58_range_entry *) calloc(1, sizeof(*e));
+    // Evict any overlapping ranges (e.g., smaller view growing to full tensor, or reshaped view)
+    // so registered ranges remain mutually disjoint.
+    int evicted = 0;
+    tq1_58_range_entry * new_head = head;
+    tq1_58_range_entry ** pp = &new_head;
+    while (*pp != NULL) {
+        tq1_58_range_entry * cur = *pp;
+        if (cur->base < end_addr && cur->end > base_addr) {
+            *pp = cur->next;
+            free(cur->shadow);
+            free(cur->ready);
+            free(cur);
+            evicted = 1;
+        } else {
+            pp = &cur->next;
+        }
+    }
+
+    tq1_58_range_entry * e = (tq1_58_range_entry *) calloc(1, sizeof(*e));
     GGML_ASSERT(e != NULL);
     e->base = base_addr;
     e->end = end_addr;
-    e->nrows = (int) nrows;
+    e->nrows = nrows;
     e->nblocks = nblocks;
     e->row_bytes = row_bytes;
     e->shadow_row_bytes = shadow_row_bytes;
@@ -1260,9 +1354,12 @@ void ggml_cpu_tq1_58_prepare_range(const void * base, int64_t nrows, int64_t nco
     GGML_ASSERT(e->shadow != NULL);
     e->ready = (uint32_t *) calloc((size_t) nrows, sizeof(uint32_t));
     GGML_ASSERT(e->ready != NULL);
-    e->next = g_tq1_58_ranges;
-    g_tq1_58_ranges = e;
-    g_tq1_58_last_range = e;
+    e->next = new_head;
+    tq1_58_atomic_store(&g_tq1_58_ranges_atomic, (uintptr_t) e);
+    tq1_58_atomic_store(&g_tq1_58_last_range_atomic, (uintptr_t) e);
+    if (evicted) {
+        tq1_58_atomic_store(&g_tq1_58_cache_gen, tq1_58_atomic_load(&g_tq1_58_cache_gen) + 1);
+    }
 
     uintptr_t min_key = tq1_58_atomic_load(&g_tq1_58_row_min_key);
     if (min_key == 0 || base_addr < min_key) {
@@ -1303,14 +1400,16 @@ void ggml_cpu_tq1_58_cache_clear(void) {
     }
     tq1_58_atomic_store(&g_tq1_58_row_min_key, 0);
     tq1_58_atomic_store(&g_tq1_58_row_max_end, 0);
-    while (g_tq1_58_ranges != NULL) {
-        tq1_58_range_entry * e = g_tq1_58_ranges;
-        g_tq1_58_ranges = e->next;
-        free(e->shadow);
-        free(e->ready);
-        free(e);
+    tq1_58_range_entry * cur = (tq1_58_range_entry *) tq1_58_atomic_load(&g_tq1_58_ranges_atomic);
+    while (cur != NULL) {
+        tq1_58_range_entry * next = cur->next;
+        free(cur->shadow);
+        free(cur->ready);
+        free(cur);
+        cur = next;
     }
-    g_tq1_58_last_range = NULL;
+    tq1_58_atomic_store(&g_tq1_58_ranges_atomic, 0);
+    tq1_58_atomic_store(&g_tq1_58_last_range_atomic, 0);
     g_tq1_58_tls_range.entry = NULL;
     tq1_58_atomic_store(&g_tq1_58_cache_gen, tq1_58_atomic_load(&g_tq1_58_cache_gen) + 1);
     tq1_58_writer_exit();
@@ -1321,7 +1420,8 @@ void ggml_cpu_tq1_58_cache_invalidate_range(const void * base, size_t size) {
         return;
     }
     tq1_58_atomic_t * buckets = (tq1_58_atomic_t *) tq1_58_atomic_load(&g_tq1_58_row_buckets_atomic);
-    if (buckets == NULL && g_tq1_58_ranges == NULL) {
+    tq1_58_range_entry * ranges = (tq1_58_range_entry *) tq1_58_atomic_load(&g_tq1_58_ranges_atomic);
+    if (buckets == NULL && ranges == NULL) {
         return;
     }
     const uintptr_t lo = (uintptr_t) base;
@@ -1333,7 +1433,8 @@ void ggml_cpu_tq1_58_cache_invalidate_range(const void * base, size_t size) {
     }
     tq1_58_writer_enter();
     buckets = (tq1_58_atomic_t *) tq1_58_atomic_load(&g_tq1_58_row_buckets_atomic);
-    if (buckets == NULL && g_tq1_58_ranges == NULL) {
+    ranges = (tq1_58_range_entry *) tq1_58_atomic_load(&g_tq1_58_ranges_atomic);
+    if (buckets == NULL && ranges == NULL) {
         tq1_58_writer_exit();
         return;
     }
@@ -1365,7 +1466,8 @@ void ggml_cpu_tq1_58_cache_invalidate_range(const void * base, size_t size) {
         tq1_58_atomic_store(&buckets[i], (uintptr_t) kept);
     }
     int ranges_removed = 0;
-    tq1_58_range_entry ** pp = &g_tq1_58_ranges;
+    tq1_58_range_entry * new_head = ranges;
+    tq1_58_range_entry ** pp = &new_head;
     while (*pp != NULL) {
         tq1_58_range_entry * e = *pp;
         if (e->base < hi && e->end > lo) {
@@ -1386,7 +1488,8 @@ void ggml_cpu_tq1_58_cache_invalidate_range(const void * base, size_t size) {
         }
     }
     if (ranges_removed) {
-        g_tq1_58_last_range = NULL;
+        tq1_58_atomic_store(&g_tq1_58_ranges_atomic, (uintptr_t) new_head);
+        tq1_58_atomic_store(&g_tq1_58_last_range_atomic, 0);
         tq1_58_atomic_store(&g_tq1_58_cache_gen, tq1_58_atomic_load(&g_tq1_58_cache_gen) + 1);
     }
     if (live == 0) {

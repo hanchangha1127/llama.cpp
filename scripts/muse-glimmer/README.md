@@ -13,15 +13,18 @@ precision and scale calibration.
 
 | Variant | FFN layout | Text GGUF | VL GGUF | WikiText-2 PPL | KLD vs official |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Pure QAT v4 (published) | gate/up/down ternary, layer-wise QAT v4 | 8,761,160,864 B | 10,425,454,592 B | **13.14 +/- 0.39** | **0.904** |
-| Hybrid QAT v4 (published) | gate/up ternary QAT v4, down_proj source INT4 Q4_1 | 11,649,811,616 B | 13,314,105,344 B | **8.35 +/- 0.24** | **0.382** |
+| Pure QAT v5 (published) | gate/up/down ternary, end-to-end logit KLD v5 | 8,761,160,864 B | 10,425,454,592 B | **9.69 +/- 0.29** | **0.546** |
+| Hybrid QAT v5 (published) | gate/up ternary v5, down_proj source INT4 Q4_1 | 11,649,811,616 B | 13,314,105,344 B | **7.86 +/- 0.23** | **0.310** |
 | Official Q4_K reference | all linears Q4_K | 15,686,273,440 B | - | 6.305 +/- 0.18 | 0 |
 
 PPL/KLD were measured on WikiText-2 test, 32 chunks of 512 tokens, FP4 KV +
 FlashAttention on Radeon 8060S (gfx1151). The official Q4_K reference with F16 KV
 has PPL 6.241; the previous v2 hybrid QAT model with F16 KV has PPL 9.657. The
 previous v2 scale-only release measured Pure 16.93 +/- 0.51 PPL / 1.178 KLD and
-Hybrid 9.25 +/- 0.27 PPL / 0.503 KLD.
+Hybrid 9.25 +/- 0.27 PPL / 0.503 KLD. The previous v4 release measured Pure
+13.14 +/- 0.39 PPL / 0.904 KLD and Hybrid 8.35 +/- 0.24 PPL / 0.382 KLD; v5
+starts from v4 with frozen ternary trits and optimizes FFN FP16 scales plus all
+F32 norms end-to-end (0 extra bytes, 0% inference overhead).
 
 The pure variant preserves the 1.58-bit ternary FFN format for all 156 FFN
 matrices. The hybrid variant keeps `down_proj` in the exact source INT4 (Q4_1)
@@ -118,39 +121,70 @@ Layer 0 / 19 sweep (6,144 train / 2,048 val tokens, 60 steps, cosine LR):
 | Pure | 0 | 0.0199 | 0.0186 | **0.0182** (1.06% flips) |
 | Pure | 19 | 0.2318 | 0.2232 | **0.2178** (0.30% flips) |
 
-Full 52-layer QAT runs (v4 is published; v2/v3 are historical comparisons):
+Full 52-layer QAT runs (v5 is published; v2/v3/v4 are historical comparisons):
 
 | Variant | Method | WikiText-2 PPL | KLD vs official | Same top-1 |
 | --- | --- | ---: | ---: | ---: |
 | Hybrid v2 (previous) | scale-only, WikiText-2 6K | `9.254 ± 0.269` | `0.503 ± 0.009` | `73.24%` |
 | Hybrid v3 (experimental) | `--trit-ste --trit-lr 1e-2`, WikiText-2 6K | `9.100 ± 0.266` (-1.67%) | `0.481 ± 0.009` (-4.37%) | `73.62%` |
-| **Hybrid v4 (published)** | `--trit-ste`, `--post-norm-loss --train-norms --auto-smooth-in --split-grad-clip --batch-size 2048 --steps 120 --best-val-every 15 --polish-steps 20`, 16K multi-domain | **`8.349 ± 0.242`** (**-9.79%**) | **`0.382 ± 0.008`** (**-24.1%**) | **`76.48%`** |
+| Hybrid v4 (previous) | `--trit-ste`, `--post-norm-loss --train-norms --auto-smooth-in --split-grad-clip --batch-size 2048 --steps 120 --best-val-every 15 --polish-steps 20`, 16K multi-domain | `8.349 ± 0.242` (-9.79% vs v2) | `0.382 ± 0.008` (-24.1% vs v2) | `76.48%` |
+| **Hybrid v5 (E2E KLD, published)** | `qat_e2e_kld.py` starting from v4 (frozen trits; 54M FFN scales + 1.39M norms distilled end-to-end against Top-64+tail Q4_K logits, 65.5K unique tokens, 64 steps) | **`7.863 ± 0.229`** (**-5.8% vs v4**) | **`0.310 ± 0.007`** (**-18.9% vs v4**) | **`78.68%`** |
 | Pure v2 (previous) | scale-only, WikiText-2 6K | `16.925 ± 0.508` | `1.178 ± 0.015` | - |
 | Pure v3 (experimental) | `--trit-ste --trit-lr 1e-2`, WikiText-2 6K | `15.867 ± 0.474` (-6.25%) | `1.108 ± 0.015` (-5.95%) | `60.81%` |
-| **Pure v4 (published)** | same v4 recipe as Hybrid v4 | **`13.135 ± 0.392`** (**-22.4%**) | **`0.904 ± 0.013`** (**-23.3%**) | **`64.82%`** |
+| Pure v4 (previous) | same v4 recipe as Hybrid v4 | `13.135 ± 0.392` (-22.4% vs v2) | `0.904 ± 0.013` (-23.3% vs v2) | `64.82%` |
+| **Pure v5 (E2E KLD, published)** | `qat_e2e_kld.py` starting from v4 (frozen trits; 81M FFN scales + 1.39M norms distilled end-to-end against Top-64+tail Q4_K logits, 65.5K unique tokens, 64 steps) | **`9.686 ± 0.293`** (**-26.3% vs v4**) | **`0.546 ± 0.010`** (**-39.6% vs v4**) | **`72.68%`** |
 
-Key findings for v4 (applies identically to both Pure and Hybrid with 0 byte size
-increase and 0% inference overhead):
-- Muse Glimmer applies `rms_norm(ffn_out, 1e-8) * post_ffw_norm.weight` before
-  adding FFN output to the residual stream; optimizing MSE in this post-norm
-  residual space (`--post-norm-loss`) while keeping `post_ffw_norm.weight` frozen
-  (preventing MSE shrinkage) and jointly optimizing F32 `ffn_norm.weight`
-  (`--train-norms`) plus per-layer `--auto-smooth-in` (`p in {0, 0.25, 0.5}`)
-  drives the bulk of the quality jump.
-- Multi-domain calibration (36 chunks / 18,432 tokens: 16,384 train / 2,048 val,
-  WikiText-2 + Muse Glimmer chat template with `--parse-special`, code, Korean/
-  English reasoning) improves both WikiText-2 metrics and greedy chat channel
-  stability (Hybrid v4 cleanly transitions `to=self` -> `<|eom|><|start|>assistant
-  to=user` -> working code where Hybrid v2 looped in `to=self`; Pure v4 restores
-  valid `to=self<|message|>` headers where Pure v2 broke immediately).
-- Use `sync_vl_ffn.py` to losslessly copy trained FFN + `ffn_norm` /
-  `post_ffw_norm` tensors from a text GGUF into a VL GGUF in seconds without
-  retraining. `qat_sequential.py` wraps single- or multi-stage runs (`--stages 1`
-  clean teacher recommended; multi-stage student re-dump is kept as an option).
-- `llama-calib-dump` also supports `--tensors`, `--layers`, `--chunk-offset`,
-  and `--parse-special`.
+Key findings for v4 & v5 (applies identically to both Pure and Hybrid with 0 byte
+size increase and 0% inference overhead):
+- **Local QAT v4**: Muse Glimmer applies `rms_norm(ffn_out, 1e-8) * post_ffw_norm.weight`
+  before adding FFN output to the residual stream; optimizing MSE in this
+  post-norm residual space (`--post-norm-loss`) while keeping `post_ffw_norm.weight`
+  frozen (preventing MSE shrinkage) and jointly optimizing F32 `ffn_norm.weight`
+  (`--train-norms`) plus per-layer `--auto-smooth-in` (now refined to
+  `--smooth-powers 0.0,0.1,0.2,0.3` with optional `--gptq-init` block-Cholesky
+  initialization) drives the local QAT jump.
+- **End-to-End Logit KLD Distillation v5 (`qat_e2e_kld.py`)**: Starting from v4
+  weights with ternary trits frozen in 2-bit packed GPU storage and frozen `Q4_1`
+  weights packed on GPU (~9.4–11.7 GiB VRAM), `qat_e2e_kld.py` runs the exact
+  52-layer Muse Glimmer graph (including SWA/NoPE `rope_pattern` verified by a
+  mandatory pre-training parity gate: 99.61% / 98.05% Top-1 match and ~0.001
+  self-KLD vs `llama.cpp`) with gradient checkpointing and directly minimizes
+  exact (K+1)-bin KL Divergence against `llama-calib-dump --logits-topk 64`
+  official `Q4_K` teacher logits. Optimizing all FFN FP16 scales + all F32
+  residual/output norms with decoupled trust-region anchoring eliminates
+  cross-layer drift: **Pure PPL drops `13.14 -> 9.69` (`-26.3%`, KLD `0.904 -> 0.546`,
+  closing 50.5% of the remaining gap to Q4_K)** and eliminates greedy repetition
+  loops on coding prompts; **Hybrid PPL drops `8.35 -> 7.86` (`-5.8%`, KLD
+  `0.382 -> 0.310`, closing 23.7% of the remaining gap to Q4_K)**.
+- Use `sync_vl_ffn.py` to losslessly copy all trained FFN + norm tensors
+  (`blk.*.{ffn_gate,ffn_up,ffn_down,ffn_norm,post_ffw_norm,attn_norm,post_attention_norm}.weight`
+  and `output_norm.weight`) from a text GGUF into a VL GGUF in seconds without
+  retraining. `qat_sequential.py` wraps single- or multi-stage local runs.
+- `llama-calib-dump` supports `--tensors` (or `--tensors none`), `--layers`,
+  `--chunk-offset`, `--parse-special`, and `--logits-topk K` (saving `tokens.bin`,
+  `topk_ids.bin`, `topk_probs.bin`, `tail_probs.bin`, `lse.bin`, `meta.txt`).
 
-The published Pure and Hybrid text, VL, and compat TQ1_0 GGUFs use v4 weights.
+Reproduce QAT v5 (End-to-End Logit KLD Distillation from v4):
+
+```bash
+llama-calib-dump -m Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf -f train_corpus.txt \
+  -o teacher_train --chunks 128 --ctx 512 --tensors none --logits-topk 64 \
+  --parse-special -ngl 99 -t 16
+llama-calib-dump -m Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf -f valid_corpus.txt \
+  -o teacher_valid --chunks 16 --ctx 512 --tensors none --logits-topk 64 \
+  --parse-special -ngl 99 -t 16
+python scripts/muse-glimmer/qat_e2e_kld.py \
+  --src hybrid-qat-v4.gguf --out hybrid-qat-v5.gguf \
+  --train-dir teacher_train --valid-dir teacher_valid \
+  --epochs 1 --grad-accum 2 --lr-alpha 3e-3 --lr-norm 1e-3 --anchor-wd 0.5
+python scripts/muse-glimmer/qat_e2e_kld.py \
+  --src pure-qat-v4.gguf --out pure-qat-v5.gguf \
+  --train-dir teacher_train --valid-dir teacher_valid \
+  --epochs 1 --grad-accum 2 --lr-alpha 4e-3 --lr-norm 1.5e-3 --anchor-wd 0.5
+```
+
+Published Hugging Face GGUFs carry v5 weights for text, VL, and compat TQ1_0;
+v4 and earlier remain historical comparisons.
 
 For an intermediate-quality variant, `convert_ffn_down_q4_1.py --layers 0-3,48-51`
 converts any comma-separated list of layer indices or ranges to Q4_1, producing
@@ -230,45 +264,42 @@ TQ1_0 repacks and bundles the repacker/QAT scripts under `scripts/`.
   architectures stay on the TQ2_0 path without allocating duplicate B81 decode
   shadows, and device shadow caches are invalidated on buffer free and tensor
   mutation hooks.
-- CPU fallback allocates one contiguous TQ1_0 shadow range per TQ1_58 matmul
-  tensor, resolves rows through a thread-local range cache, and amortizes
-  reader depth per matmul chunk. Direct/non-contiguous rows use the pointer
-  and signature row cache, both protected by 128 cache-line-padded distributed
-  reader counters + writer drain with interval-overlap invalidation on all
-  host buffer frees (including `mmap`/`from_ptr`) and mutations. AVX-512
-  VBMI+VNNI processes two TQ1_0 blocks at a time with byte-LUT decode and VNNI
-  accumulation, with AVX2 fallback; measured 32-thread TG is 4.63 tok/s for
-  TQ1_58 (up from 3.47 tok/s) and 4.72 tok/s for the TQ1_0 repack.
+- CPU fallback uses contiguous per-tensor TQ1_58->TQ1_0 shadow ranges (`MUL_MAT`
+  2D/3D/4D + `MUL_MAT_ID` active expert slices) with a lock-free reader fast
+  path in `ggml_cpu_tq1_58_prepare_range()`, atomic range-list pointers,
+  overlapping/growing range eviction, a thread-local range cache, and reader
+  depth amortized per matmul chunk. Direct/non-contiguous rows use the
+  signature-checked row cache; all host buffer frees (including `mmap`/`from_ptr`)
+  and mutations invalidate overlapping ranges. AVX-512 kernels cover 4-block
+  VBMI+VNNI `TQ1_0 × Q8_K` (4× fewer LUT loads, full 64B `qs1`/`qh`), 512-bit
+  2-block VNNI `Q4_1 × Q8_1` (4-block unrolled), and single-pass 64-weight
+  AVX-512BW+VNNI `FP4 × Q8_0`, with AVX2 fallbacks.
 - Vulkan implements native TQ1_58 dequantize/get-rows/matvec/matmul, a lazy
   GPU `TQ1_0` shadow cache (`tq1_58_to_tq1_0.comp`, ~4.37 GB Pure / ~2.91 GB
   Hybrid, automatically invalidated on buffer free/clear/write/copy, opt-out via
-  `GGML_VK_TQ1_58_NO_SHADOW=1`), an optimized 256-entry LUT `mul_mat_vec_tq1_0.comp`
-  (`NUM_ROWS = 4`, hoisted scale `d`, shared activation loads), integer
-  cooperative-matrix `TQ1_0` prompt processing (`mul_mmq_cm1` with fused
-  tile prefetch for both `MUL_MAT` [128-element half-block] and `MUL_MAT_ID`
-  [64-element quarter-block], sequential `*3` SWAR unpacking `tq1_0_unpack4_i8`,
-  and shared `buf_a_d[BM]` scales), and native `GGML_TYPE_FP4` KV cache (`SET_ROWS`, IEEE-754 RTE
-  `CPY`, `dequant_fp4_transpose`, `FLASH_ATTN_EXT`). Verified Radeon 8060S runs
-  measure Pure F16 KV PP512 = 389.46 +/- 9.99 tok/s (up +16.4% from 334.65 tok/s;
-  TG32 = 20.33 / TG64 = 20.37 tok/s, 3.14x over original 6.48 tok/s and matching
-  the optimized `TQ1_0` repack at 20.48 tok/s), Pure FP4 KV PP512 = 385.27 +/-
-  9.67 tok/s (+12.5%, TG64 = 19.62 tok/s), and Hybrid FP4 KV PP512 = 371.12 +/-
-  4.24 tok/s (+15.7%, TG64 = 14.87 tok/s), matching ROCm0 greedy output on Pure
-  and Hybrid F16 KV and 4-chunk WikiText-2 PPL (20.28 +/- 1.80 vs 20.07 +/- 1.77).
-  Metal matvec/matmul/dequantize kernels include row bounds checks and 32-lane
-  SIMD decoding, but were not hardware-tested in the Windows build environment.
-- Tests: `test-quantize-fns` covers TQ1_58 roundtrip, AVX2 `ggml_vec_dot_fp4_q8_0`,
-  4-row imatrix weighting, FP4/TQ1_58 row validation, CPU row-cache
-  invalidation (including concurrent 4-thread stress), and the graph-compute
-  range-cache mutation/concurrency test; `test-backend-ops` passes
-  19/19 TQ1_58 `MUL_MAT` cases on CPU/ROCm0 (18/18 on Vulkan0 both shadow ON
-  and `NO_SHADOW=1`), 16/16 `MUL_MAT` tq1_0 and 16/16 `MUL_MAT_ID` tq1_58/tq1_0
-  on Vulkan0, plus 8/8 `SET_ROWS` fp4, 5/5 `CPY` fp4, and 25/25
-  `FLASH_ATTN_EXT` fp4 across CPU, ROCm0, and Vulkan0; `gguf-py/tests` (23
-  tests) covers TQ1_58/FP4 quantizers, layer parsing, repacking, `sync_vl_ffn`,
-  and `qat_sequential`;
-  `.github/workflows/muse-glimmer.yml` runs the CPU TQ1_58 + FP4 tests and
-  Vulkan build.
+  `GGML_VK_TQ1_58_NO_SHADOW=1`), integer `TQ1_0 × Q8_1` (`dotPacked4x8EXT`)
+  `mul_mat_vecq` decode shaders (`MUL_MAT` + `MUL_MAT_ID`, hoisted 16-element
+  tiles) for batched/non-RDNA3/4 paths while RDNA3/RDNA4 single-token decode
+  keeps the faster 256-entry LUT FP `mul_mat_vec_tq1_0.comp` (`NUM_ROWS = 4`),
+  integer cooperative-matrix `TQ1_0` prompt processing (`mul_mmq_cm1` for
+  `MUL_MAT` and `MUL_MAT_ID`) plus non-coopmat `mul_mmq.comp` `TQ1_0 × Q8_1`
+  fallback, and native `GGML_TYPE_FP4` KV cache (`SET_ROWS`, IEEE-754 RTE
+  `CPY`, `dequant_fp4_transpose`, `FLASH_ATTN_EXT`).
+- Tests: `test-quantize-fns` (0 failed) covers TQ1_58 roundtrip, AVX-512/AVX2
+  `Q4_1`/`TQ1_0`/`FP4` dots, 4-row imatrix weighting, FP4/TQ1_58 validation,
+  CPU row-cache invalidation + 4-thread stress, and CPU range-cache growth /
+  aligned sub-view reuse / `mul_mat_id` / concurrent mutation stress;
+  `test-backend-ops` passes `MUL_MAT` `q4_1|tq1_0|tq1_58|fp4` 137/137 on both
+  ROCm0 and CPU, full `MUL_MAT_ID` 1768/1768 (ROCm0) and 1794/1794 (CPU)
+  including 16/16 TQ1_0/TQ1_58 cases, Vulkan0 `MUL_MAT` 34/34 &
+  `MUL_MAT_ID` 16/16 (both default MMVQ+CM1 and `GGML_VK_DISABLE_COOPMAT=1`
+  non-coopmat MMQ), `NO_SHADOW=1` 18/18, and `FLASH_ATTN_EXT` `fp4` 25/25 on
+  ROCm0/CPU/Vulkan0; `CPY`/`SET_ROWS` `fp4` pass 16/16 Vulkan0 (19/19 ROCm0,
+  97/97 CPU); `gguf-py/tests` passes 23/23 tests. Shared-machine Vulkan FP4 KV
+  benchmarks (`-t 1 -fa on`, 3 reps) measure Pure PP128 362.95 / PP512 406.97 /
+  TG64 19.82 t/s and Hybrid PP128 369.71 / PP512 392.28 / TG64 16.62 t/s;
+  keeping the LUT path for RDNA3/RDNA4 single-token decode raised Pure TG64
+  from 15.50 t/s with the integer `TQ1_0 x Q8_1` path.
 - RDNA3.5 tuning with exclusive resources kept the existing J=128/I=64/128-thread/
   occupancy-3/Stream-K B81 MMQ tile (upgraded to single 32-bit `memcpy` global
   loads and pure 32-bit B81 decode extraction) and the FP4 GQA-16 FA tile (with

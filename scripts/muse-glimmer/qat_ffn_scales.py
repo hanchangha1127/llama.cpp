@@ -130,6 +130,58 @@ def load_proj_gpu(shards, layer, mod, s=None):
     return t, a16, w
 
 
+def quantize_ternary_gptq_gpu(w, X, damp_ratio=0.01, block_size=256):
+    """Block-Cholesky GPTQ-aware ternary initialization on [N, G, 256] weights using input activations X [T, K]."""
+    N, G, B = w.shape
+    assert B == block_size
+    K = G * B
+    Xf = X.float()
+    H = (Xf.T @ Xf) / float(Xf.shape[0])
+    diag = torch.diag(H)
+    damp = damp_ratio * diag.mean().clamp_min(1e-8)
+    H.diagonal().add_(damp)
+    # Per-group 256x256 inverse Cholesky for fast, stable within-block error compensation
+    W = w.reshape(N, K).float().clone()
+    T_out = torch.empty((N, G, B), dtype=torch.float32, device=w.device)
+    A_out = torch.empty((N, G), dtype=torch.float32, device=w.device)
+    for g in range(G):
+        c0 = g * B
+        c1 = c0 + B
+        Hg = H[c0:c1, c0:c1]
+        Wg = W[:, c0:c1].clone()
+        diag_g = torch.diag(Hg).clamp_min(1e-8)
+        # Initialize group scale with Hessian-diagonal weighting
+        _, alpha = quantize_ternary_gpu(Wg.unsqueeze(1), diag_g)
+        alpha = alpha.squeeze(1)
+        inv_a = torch.where(alpha > 0, 1.0 / alpha, torch.zeros_like(alpha))
+        try:
+            L = torch.linalg.cholesky(Hg)
+            Hinv = torch.cholesky_inverse(L)
+            Hinv_U = torch.linalg.cholesky(Hinv, upper=True)
+        except RuntimeError:
+            t_fb, a_fb = quantize_ternary_gpu(Wg.unsqueeze(1), diag_g)
+            T_out[:, g, :] = t_fb.squeeze(1)
+            A_out[:, g] = a_fb.squeeze(1)
+            continue
+        Tg = torch.empty_like(Wg)
+        for j in range(B):
+            wj = Wg[:, j]
+            q_trit = torch.clamp(torch.round(wj * inv_a), -1.0, 1.0)
+            Tg[:, j] = q_trit
+            err = (wj - q_trit * alpha) / Hinv_U[j, j].clamp_min(1e-8)
+            if j + 1 < B:
+                Wg[:, j + 1:] -= err[:, None] * Hinv_U[j, j + 1:][None, :]
+        # Re-fit optimal FP16 scale under Hessian diagonal for the GPTQ-chosen trits
+        aw = w[:, g, :].abs()
+        mask = Tg != 0
+        num = (torch.where(mask, aw, torch.zeros_like(aw)) * diag_g[None, :]).sum(dim=-1)
+        den = (mask.float() * diag_g[None, :]).sum(dim=-1)
+        alpha_new = torch.where(den > 0, num / den, torch.zeros_like(alpha)).half().float()
+        T_out[:, g, :] = Tg
+        A_out[:, g] = alpha_new
+    return T_out.contiguous(), A_out.contiguous()
+
+
 def compute_smooth_in_scale(x_tr_f, w_gate, w_up, power):
     hidden = x_tr_f.shape[-1]
     if power <= 0.0:
@@ -144,7 +196,7 @@ def compute_smooth_in_scale(x_tr_f, w_gate, w_up, power):
     return s_in
 
 
-def select_auto_smooth_in(x_tr_f, x_va_f, y_va_ref, w_gate, w_up, w_down_eval, im_g, im_u, post_w0, use_post_norm, powers=(0.0, 0.25, 0.5)):
+def select_auto_smooth_in(x_tr_f, x_va_f, y_va_ref, w_gate, w_up, w_down_eval, im_g, im_u, post_w0, use_post_norm, powers=(0.0, 0.1, 0.2, 0.3)):
     """Select the smoothing power in `powers` that minimizes initial validation rel MSE."""
     hidden = x_tr_f.shape[-1]
     best_p = 0.0
@@ -347,7 +399,11 @@ def main():
                     help="also optimize post_ffw_norm.weight (experimental; can shrink residual scales)")
     ap.add_argument("--norm-lr", type=float, default=5e-3, help="learning rate for --train-norms")
     ap.add_argument("--auto-smooth-in", action="store_true",
-                    help="select per-layer AWQ/SmoothQuant input smoothing power in {0, 0.25, 0.5} minimizing initial val MSE")
+                    help="select per-layer AWQ/SmoothQuant input smoothing power in --smooth-powers minimizing initial val MSE")
+    ap.add_argument("--smooth-powers", default="0.0,0.1,0.2,0.3",
+                    help="comma-separated smoothing powers for --auto-smooth-in (default: 0.0,0.1,0.2,0.3)")
+    ap.add_argument("--gptq-init", action="store_true",
+                    help="use block-Cholesky GPTQ-aware ternary initialization before QAT")
     ap.add_argument("--best-val-every", type=int, default=0,
                     help="evaluate validation every N steps and restore best checkpoint (0 = disabled)")
     ap.add_argument("--polish-steps", type=int, default=0,
@@ -441,21 +497,49 @@ def main():
             y_tr_pn = apply_post_norm(y_tr, post_w0)
             y_va_pn = apply_post_norm(y_va, post_w0)
 
-        td, ad = quantize_ternary_gpu(w_down_raw, im_d)
+        smooth_powers = tuple(float(x) for x in args.smooth_powers.split(",") if x.strip())
+        if args.gptq_init:
+            # down_proj GPTQ init uses FFN hidden activations approximated from teacher gate/up
+            td, ad = quantize_ternary_gpu(w_down_raw, im_d)
+        else:
+            td, ad = quantize_ternary_gpu(w_down_raw, im_d)
         smooth_p = 0.0
         inv_s_init = None
         if args.auto_smooth_in:
             wd_eval = (td * ad[..., None]).reshape(out_size, -1).to(torch.bfloat16)
             y_ref = y_va_pn if args.post_norm_loss else y_va
             smooth_p, (s_in, g_tup, u_tup) = select_auto_smooth_in(
-                x_tr_f, x_va_f, y_ref, w_gate_raw, w_up_raw, wd_eval, im_g, im_u, post_w0, args.post_norm_loss
+                x_tr_f, x_va_f, y_ref, w_gate_raw, w_up_raw, wd_eval, im_g, im_u, post_w0, args.post_norm_loss,
+                powers=smooth_powers,
             )
             del wd_eval
             inv_s_init = 1.0 / s_in
+            if args.gptq_init:
+                x_tr_s = x_tr_f / s_in[None, :]
+                tg, ag = quantize_ternary_gptq_gpu(g_tup[2], x_tr_s)
+                tu, au = quantize_ternary_gptq_gpu(u_tup[2], x_tr_s)
+                g_tup = (tg, ag, g_tup[2])
+                u_tup = (tu, au, u_tup[2])
+                with torch.no_grad():
+                    hg = F.silu(F.linear(x_tr_s.to(torch.bfloat16), (tg * ag[..., None]).reshape(-1, hidden_size).to(torch.bfloat16)).float())
+                    hu = F.linear(x_tr_s.to(torch.bfloat16), (tu * au[..., None]).reshape(-1, hidden_size).to(torch.bfloat16)).float()
+                    h_tr = hg * hu
+                td, ad = quantize_ternary_gptq_gpu(w_down_raw, h_tr)
+                del x_tr_s, hg, hu, h_tr
             params = {"gate_proj": g_tup, "up_proj": u_tup, "down_proj": (td, ad, w_down_raw)}
         else:
-            tg, ag = quantize_ternary_gpu(w_gate_raw, im_g)
-            tu, au = quantize_ternary_gpu(w_up_raw, im_u)
+            if args.gptq_init:
+                tg, ag = quantize_ternary_gptq_gpu(w_gate_raw, x_tr_f)
+                tu, au = quantize_ternary_gptq_gpu(w_up_raw, x_tr_f)
+                with torch.no_grad():
+                    hg = F.silu(F.linear(x_tr_f.to(torch.bfloat16), (tg * ag[..., None]).reshape(-1, hidden_size).to(torch.bfloat16)).float())
+                    hu = F.linear(x_tr_f.to(torch.bfloat16), (tu * au[..., None]).reshape(-1, hidden_size).to(torch.bfloat16)).float()
+                    h_tr = hg * hu
+                td, ad = quantize_ternary_gptq_gpu(w_down_raw, h_tr)
+                del hg, hu, h_tr
+            else:
+                tg, ag = quantize_ternary_gpu(w_gate_raw, im_g)
+                tu, au = quantize_ternary_gpu(w_up_raw, im_u)
             if args.train_norms:
                 inv_s_init = torch.ones(hidden_size, device="cuda", dtype=torch.float32)
             params = {"gate_proj": (tg, ag, w_gate_raw), "up_proj": (tu, au, w_up_raw), "down_proj": (td, ad, w_down_raw)}

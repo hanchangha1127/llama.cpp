@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Fast lossless sync of trained LLM FFN + norm tensors from a text GGUF into a VL GGUF.
 
-Copies matching `blk.*.ffn_{gate,up,down}.weight`, `blk.*.ffn_norm.weight`, and
-`blk.*.post_ffw_norm.weight` tensors byte-for-byte after verifying type and shape
-compatibility. Works for both Pure (all ternary) and Hybrid (Q4_1 down_proj) models.
+Copies matching `blk.*.{ffn_gate,ffn_up,ffn_down,ffn_norm,post_ffw_norm,attn_norm,post_attention_norm}.weight`
+and `output_norm.weight` tensors byte-for-byte after verifying type and shape
+compatibility. Works for both Pure (all ternary) and Hybrid (Q4_1 down_proj) models,
+including End-to-End KLD distilled (QAT v5) checkpoints.
 """
 import argparse
 import importlib.util
@@ -22,7 +23,10 @@ SYNC_SUFFIXES = (
     ".ffn_down.weight",
     ".ffn_norm.weight",
     ".post_ffw_norm.weight",
+    ".attn_norm.weight",
+    ".post_attention_norm.weight",
 )
+SYNC_EXACT = ("output_norm.weight",)
 
 
 def tensor_nbytes(info):
@@ -67,7 +71,7 @@ def sync_vl_ffn(src_text, src_vl, out_vl, in_place=False):
 
     targets = [
         name for name in sorted(tmap)
-        if name.startswith("blk.") and any(name.endswith(sfx) for sfx in SYNC_SUFFIXES)
+        if name in SYNC_EXACT or (name.startswith("blk.") and any(name.endswith(sfx) for sfx in SYNC_SUFFIXES))
     ]
     if not targets:
         raise RuntimeError("No matching FFN/norm tensors found in --src-text")

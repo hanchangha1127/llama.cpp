@@ -1508,9 +1508,14 @@ UseGgmlGemm1:;
     #endif
     }
 
-    if (ith == 0 && src0->type == GGML_TYPE_TQ1_58 && src0->ne[2] == 1 && src0->ne[3] == 1 &&
+    if (ith == 0 && src0->type == GGML_TYPE_TQ1_58 &&
             src0->nb[1] == ggml_row_size(GGML_TYPE_TQ1_58, src0->ne[0])) {
-        ggml_cpu_tq1_58_prepare_range(src0->data, src0->ne[1], src0->ne[0]);
+        if (src0->ne[2] == 1 && src0->ne[3] == 1) {
+            ggml_cpu_tq1_58_prepare_range(src0->data, src0->ne[1], src0->ne[0]);
+        } else if (src0->nb[2] == src0->nb[1] * (size_t) src0->ne[1] &&
+                   src0->nb[3] == src0->nb[2] * (size_t) src0->ne[2]) {
+            ggml_cpu_tq1_58_prepare_range(src0->data, src0->ne[1] * src0->ne[2] * src0->ne[3], src0->ne[0]);
+        }
     }
 
     if (ith == 0) {
@@ -1883,6 +1888,16 @@ static void ggml_compute_forward_mul_mat_id(
 
                 MMID_MATRIX_ROW(i02, matrix_row_counts[i02]) = (struct mmid_row_mapping) {id, iid1};
                 matrix_row_counts[i02] += 1;
+            }
+        }
+
+        if (type == GGML_TYPE_TQ1_58 && src0->ne[3] == 1 &&
+                nb01 == ggml_row_size(GGML_TYPE_TQ1_58, ne00) &&
+                (ne02 == 1 || nb02 == 0 || nb02 >= nb01 * (size_t) ne01)) {
+            for (int cur_a = 0; cur_a < n_as; ++cur_a) {
+                if (matrix_row_counts[cur_a] > 0) {
+                    ggml_cpu_tq1_58_prepare_range((const char *) src0->data + cur_a * nb02, ne01, ne00);
+                }
             }
         }
     }

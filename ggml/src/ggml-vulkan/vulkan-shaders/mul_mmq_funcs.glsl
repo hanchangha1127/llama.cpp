@@ -972,6 +972,69 @@ ACC_TYPE mmq_dot_product(const uint ib_a) {
 }
 #endif
 
+#if defined(DATA_A_TQ1_0)
+int32_t tq1_0_unpack4_i8(uint32_t raw, uint32_t pow3) {
+    const uint32_t e = ((raw & 0x00FF00FFu) * pow3) & 0x00FF00FFu;
+    const uint32_t o = (((raw >> 8) & 0x00FF00FFu) * pow3) & 0x00FF00FFu;
+    const uint32_t u4 = (((e * 3u) >> 8) & 0x00030003u) | ((o * 3u) & 0x03000300u);
+    return int32_t(((u4 | 0x80808080u) - 0x01010101u) ^ 0x80808080u);
+}
+
+void block_a_to_shmem(const uint buf_ib, const uint ib, const uint iqs, const bool is_in_bounds) {
+    if (is_in_bounds) {
+        const uint ib_k = ib / 8u;
+        const uint ib32 = ib % 8u;
+        uint32_t raw;
+        uint32_t pow3;
+        if (ib32 < 5u) {
+            raw = pack32(u16vec2(data_a_packed16[ib_k].qs[iqs * 2u],
+                                 data_a_packed16[ib_k].qs[iqs * 2u + 1u]));
+            pow3 = tq1_0_pow3(ib32);
+        } else if (ib32 < 7u || iqs < 4u) {
+            const uint q_idx = 16u + (iqs & 3u) * 2u;
+            raw = pack32(u16vec2(data_a_packed16[ib_k].qs[q_idx],
+                                 data_a_packed16[ib_k].qs[q_idx + 1u]));
+            pow3 = tq1_0_pow3((ib32 - 5u) * 2u + (iqs >> 2u));
+        } else {
+            raw = pack32(u16vec2(data_a_packed16[ib_k].qh[0],
+                                 data_a_packed16[ib_k].qh[1]));
+            pow3 = tq1_0_pow3(iqs - 4u);
+        }
+        buf_a[buf_ib].qs[iqs] = mmq_a_store(tq1_0_unpack4_i8(raw, pow3));
+
+        if (iqs == 0u) {
+            buf_a[buf_ib].d = FLOAT_TYPE(data_a_packed16[ib_k].d);
+        }
+    } else {
+        buf_a[buf_ib].qs[iqs] = 0;
+
+        if (iqs == 0u) {
+            buf_a[buf_ib].d = FLOAT_TYPE(0.0f);
+        }
+    }
+}
+
+void block_a_to_registers(const uint reg_ib, const uint buf_ib) {
+    cache_a[reg_ib].d = buf_a[buf_ib].d;
+
+    [[unroll]] for (uint iqs = 0; iqs < 8; iqs++) {
+        cache_a[reg_ib].qs[iqs] = buf_a[buf_ib].qs[iqs];
+    }
+}
+
+ACC_TYPE mmq_dot_product(const uint ib_a) {
+    int32_t q_sum = 0;
+    [[unroll]] for (uint iqs = 0; iqs < 8; iqs++) {
+        q_sum += mmq_dot(cache_a[ib_a].qs[iqs], cache_b.qs[iqs]);
+    }
+    if (MMQ_SUDOT) {
+        q_sum -= 128 * (cache_b_qsum[0] + cache_b_qsum[1]);
+    }
+
+    return ACC_TYPE(float(cache_a[ib_a].d) * float(cache_b.ds.x) * float(q_sum));
+}
+#endif
+
 void block_b_to_shmem(const uint buf_ib, const uint ib, const uint iqs, const bool is_in_bounds) {
     if (is_in_bounds) {
         const uint ib_outer = ib / 4;

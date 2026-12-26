@@ -25,6 +25,7 @@ from qat_ffn_scales import (
     load_raw_proj_gpu,
     make_minibatch_indices,
     parse_layers,
+    quantize_ternary_gptq_gpu,
     quantize_ternary_gpu,
     read_f32_tensor,
     select_auto_smooth_in,
@@ -144,7 +145,11 @@ def main():
                     help="also optimize post_ffw_norm.weight (experimental; can shrink residual scales)")
     ap.add_argument("--norm-lr", type=float, default=5e-3, help="learning rate for --train-norms")
     ap.add_argument("--auto-smooth-in", action="store_true",
-                    help="select per-layer AWQ/SmoothQuant input smoothing power in {0, 0.25, 0.5} minimizing initial val MSE")
+                    help="select per-layer AWQ/SmoothQuant input smoothing power in --smooth-powers minimizing initial val MSE")
+    ap.add_argument("--smooth-powers", default="0.0,0.1,0.2,0.3",
+                    help="comma-separated smoothing powers for --auto-smooth-in (default: 0.0,0.1,0.2,0.3)")
+    ap.add_argument("--gptq-init", action="store_true",
+                    help="use block-Cholesky GPTQ-aware ternary initialization for gate/up before QAT")
     ap.add_argument("--best-val-every", type=int, default=0,
                     help="evaluate validation every N steps and restore best checkpoint (0 = disabled)")
     ap.add_argument("--polish-steps", type=int, default=0,
@@ -233,17 +238,30 @@ def main():
             y_tr_pn = apply_post_norm(y_tr, post_w0)
             y_va_pn = apply_post_norm(y_va, post_w0)
 
+        smooth_powers = tuple(float(x) for x in args.smooth_powers.split(",") if x.strip())
         smooth_p = 0.0
         inv_s_init = None
         if args.auto_smooth_in:
             y_ref = y_va_pn if args.post_norm_loss else y_va
             smooth_p, (s_in, gate, up) = select_auto_smooth_in(
-                x_tr_f, x_va_f, y_ref, w_gate_raw, w_up_raw, fixed_down.to(torch.bfloat16), im_g, im_u, post_w0, args.post_norm_loss
+                x_tr_f, x_va_f, y_ref, w_gate_raw, w_up_raw, fixed_down.to(torch.bfloat16), im_g, im_u, post_w0, args.post_norm_loss,
+                powers=smooth_powers,
             )
             inv_s_init = 1.0 / s_in
+            if args.gptq_init:
+                x_tr_s = x_tr_f / s_in[None, :]
+                tg, ag = quantize_ternary_gptq_gpu(gate[2], x_tr_s)
+                tu, au = quantize_ternary_gptq_gpu(up[2], x_tr_s)
+                gate = (tg, ag, gate[2])
+                up = (tu, au, up[2])
+                del x_tr_s
         else:
-            tg, ag = quantize_ternary_gpu(w_gate_raw, im_g)
-            tu, au = quantize_ternary_gpu(w_up_raw, im_u)
+            if args.gptq_init:
+                tg, ag = quantize_ternary_gptq_gpu(w_gate_raw, x_tr_f)
+                tu, au = quantize_ternary_gptq_gpu(w_up_raw, x_tr_f)
+            else:
+                tg, ag = quantize_ternary_gpu(w_gate_raw, im_g)
+                tu, au = quantize_ternary_gpu(w_up_raw, im_u)
             gate = (tg, ag, w_gate_raw)
             up = (tu, au, w_up_raw)
             if args.train_norms:
