@@ -230,11 +230,15 @@ TQ1_0 repacks and bundles the repacker/QAT scripts under `scripts/`.
   architectures stay on the TQ2_0 path without allocating duplicate B81 decode
   shadows, and device shadow caches are invalidated on buffer free and tensor
   mutation hooks.
-- CPU fallback uses a shared TQ1_0 row cache guarded by 128 cache-line-padded
-  distributed reader counters + writer drain, with full-row signatures and
-  interval-overlap range invalidation on all host buffer frees (including
-  `mmap`/`from_ptr`) and mutations; measured TG on 32 threads is 3.47 tok/s
-  (up from 2.98 tok/s).
+- CPU fallback allocates one contiguous TQ1_0 shadow range per TQ1_58 matmul
+  tensor, resolves rows through a thread-local range cache, and amortizes
+  reader depth per matmul chunk. Direct/non-contiguous rows use the pointer
+  and signature row cache, both protected by 128 cache-line-padded distributed
+  reader counters + writer drain with interval-overlap invalidation on all
+  host buffer frees (including `mmap`/`from_ptr`) and mutations. AVX-512
+  VBMI+VNNI processes two TQ1_0 blocks at a time with byte-LUT decode and VNNI
+  accumulation, with AVX2 fallback; measured 32-thread TG is 4.63 tok/s for
+  TQ1_58 (up from 3.47 tok/s) and 4.72 tok/s for the TQ1_0 repack.
 - Vulkan implements native TQ1_58 dequantize/get-rows/matvec/matmul, a lazy
   GPU `TQ1_0` shadow cache (`tq1_58_to_tq1_0.comp`, ~4.37 GB Pure / ~2.91 GB
   Hybrid, automatically invalidated on buffer free/clear/write/copy, opt-out via
@@ -254,8 +258,9 @@ TQ1_0 repacks and bundles the repacker/QAT scripts under `scripts/`.
   Metal matvec/matmul/dequantize kernels include row bounds checks and 32-lane
   SIMD decoding, but were not hardware-tested in the Windows build environment.
 - Tests: `test-quantize-fns` covers TQ1_58 roundtrip, AVX2 `ggml_vec_dot_fp4_q8_0`,
-  4-row imatrix weighting, FP4/TQ1_58 row validation, and CPU row-cache
-  invalidation (including concurrent 4-thread stress); `test-backend-ops` passes
+  4-row imatrix weighting, FP4/TQ1_58 row validation, CPU row-cache
+  invalidation (including concurrent 4-thread stress), and the graph-compute
+  range-cache mutation/concurrency test; `test-backend-ops` passes
   19/19 TQ1_58 `MUL_MAT` cases on CPU/ROCm0 (18/18 on Vulkan0 both shadow ON
   and `NO_SHADOW=1`), 16/16 `MUL_MAT` tq1_0 and 16/16 `MUL_MAT_ID` tq1_58/tq1_0
   on Vulkan0, plus 8/8 `SET_ROWS` fp4, 5/5 `CPY` fp4, and 25/25

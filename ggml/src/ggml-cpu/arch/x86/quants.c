@@ -1502,6 +1502,137 @@ void ggml_vec_dot_q8_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
     *s = sumf;
 }
 
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__) && defined(__AVX512VNNI__) && defined(__AVX512VBMI__)
+// AVX-512 VBMI + VNNI TQ1_0 x Q8_K dot: decode two blocks at a time via byte LUTs and
+// accumulate the unsigned trit codes against signed Q8_K activations with VNNI.
+static const uint8_t tq1_0_decode_lut[5][256] = {
+    {
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+        2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+        2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    },
+    {
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1,
+        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2,
+        2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+        2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+        1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    },
+    {
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+        1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1,
+        1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1,
+        1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2,
+        2, 2, 2, 2, 2, 2, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2,
+        2, 2, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    },
+    {
+        0, 0, 0, 0, 1, 1, 1, 2, 2, 2, 0, 0, 0, 1, 1, 1, 2, 2, 2, 0, 0, 0, 0, 1, 1, 1, 2, 2, 2, 0, 0, 0,
+        1, 1, 1, 2, 2, 2, 0, 0, 0, 0, 1, 1, 1, 2, 2, 2, 0, 0, 0, 1, 1, 1, 2, 2, 2, 0, 0, 0, 0, 1, 1, 1,
+        2, 2, 2, 0, 0, 0, 1, 1, 1, 2, 2, 2, 0, 0, 0, 0, 1, 1, 1, 2, 2, 2, 0, 0, 0, 1, 1, 1, 2, 2, 2, 0,
+        0, 0, 1, 1, 1, 1, 2, 2, 2, 0, 0, 0, 1, 1, 1, 2, 2, 2, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 0, 0, 0, 1,
+        1, 1, 2, 2, 2, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 0, 0, 0, 1, 1, 1, 2, 2, 2, 0, 0, 0, 1, 1, 1, 1, 2,
+        2, 2, 0, 0, 0, 1, 1, 1, 2, 2, 2, 0, 0, 0, 1, 1, 1, 2, 2, 2, 2, 0, 0, 0, 1, 1, 1, 2, 2, 2, 0, 0,
+        0, 1, 1, 1, 2, 2, 2, 2, 0, 0, 0, 1, 1, 1, 2, 2, 2, 0, 0, 0, 1, 1, 1, 2, 2, 2, 2, 0, 0, 0, 1, 1,
+        1, 2, 2, 2, 0, 0, 0, 1, 1, 1, 2, 2, 2, 2, 0, 0, 0, 1, 1, 1, 2, 2, 2, 0, 0, 0, 1, 1, 1, 2, 2, 2,
+    },
+    {
+        0, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2,
+        0, 1, 2, 0, 1, 2, 0, 1, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 2, 0, 1, 2,
+        0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0,
+        1, 2, 0, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 1, 2, 0, 1, 2, 0, 1, 2, 0,
+        1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 2, 0,
+        1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1,
+        2, 0, 1, 2, 0, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 1, 2, 0, 1, 2, 0, 1,
+        2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2,
+    },
+};
+
+static inline __m512i tq1_0_decode64(const uint8_t * table, __m512i idx) {
+    const __m512i t0 = _mm512_loadu_si512((const void *) (table +   0));
+    const __m512i t1 = _mm512_loadu_si512((const void *) (table +  64));
+    const __m512i t2 = _mm512_loadu_si512((const void *) (table + 128));
+    const __m512i t3 = _mm512_loadu_si512((const void *) (table + 192));
+    const __m512i lo = _mm512_permutex2var_epi8(t0, idx, t1);
+    const __m512i hi = _mm512_permutex2var_epi8(t2, idx, t3);
+    return _mm512_mask_blend_epi8(_mm512_movepi8_mask(idx), lo, hi);
+}
+
+static inline __m512i tq1_0_pack2_32(const void * a, const void * b) {
+    const __m256i va = _mm256_loadu_si256((const __m256i *) a);
+    const __m256i vb = _mm256_loadu_si256((const __m256i *) b);
+    return _mm512_inserti64x4(_mm512_castsi256_si512(va), vb, 1);
+}
+
+static inline __m256i tq1_0_pack2_16(const void * a, const void * b) {
+    const __m128i va = _mm_loadu_si128((const __m128i *) a);
+    const __m128i vb = _mm_loadu_si128((const __m128i *) b);
+    return _mm256_inserti128_si256(_mm256_castsi128_si256(va), vb, 1);
+}
+
+static inline void tq1_0_dot_2blocks_avx512(const block_tq1_0 * x0, const block_tq1_0 * x1,
+        const block_q8_K * y0, const block_q8_K * y1, float * out0, float * out1) {
+    const __m512i qs0 = tq1_0_pack2_32(x0->qs, x1->qs);
+    __m512i acc0 = _mm512_setzero_si512();
+    for (int l = 0; l < 5; ++l) {
+        const __m512i codes = tq1_0_decode64(tq1_0_decode_lut[l], qs0);
+        const __m512i qy = tq1_0_pack2_32(y0->qs + l*32, y1->qs + l*32);
+        acc0 = _mm512_dpbusd_epi32(acc0, codes, qy);
+    }
+
+    const __m256i qs1_32 = tq1_0_pack2_16(x0->qs + 32, x1->qs + 32);
+    const __m512i qs1 = _mm512_inserti64x4(_mm512_castsi256_si512(qs1_32), qs1_32, 1);
+    __m256i acc1 = _mm256_setzero_si256();
+    for (int l = 0; l < 5; ++l) {
+        const __m256i codes = _mm512_castsi512_si256(tq1_0_decode64(tq1_0_decode_lut[l], qs1));
+        const __m256i qy = tq1_0_pack2_16(y0->qs + 160 + l*16, y1->qs + 160 + l*16);
+        acc1 = _mm256_dpbusd_epi32(acc1, codes, qy);
+    }
+
+    uint32_t qh0, qh1;
+    memcpy(&qh0, x0->qh, sizeof(qh0));
+    memcpy(&qh1, x1->qh, sizeof(qh1));
+    const __m256i powers = _mm256_set_epi16(27, 27, 27, 27, 9, 9, 9, 9, 3, 3, 3, 3, 1, 1, 1, 1);
+    const __m256i mask8 = _mm256_set1_epi16(0xFF);
+    __m256i qh0_w = _mm256_and_si256(_mm256_mullo_epi16(_mm256_cvtepu8_epi16(_mm_set1_epi32((int) qh0)), powers), mask8);
+    __m256i qh1_w = _mm256_and_si256(_mm256_mullo_epi16(_mm256_cvtepu8_epi16(_mm_set1_epi32((int) qh1)), powers), mask8);
+    const __m128i qh0_b = _mm_packus_epi16(_mm256_castsi256_si128(qh0_w), _mm256_extracti128_si256(qh0_w, 1));
+    const __m128i qh1_b = _mm_packus_epi16(_mm256_castsi256_si128(qh1_w), _mm256_extracti128_si256(qh1_w, 1));
+    __m256i qh = _mm256_inserti128_si256(_mm256_castsi128_si256(qh0_b), qh1_b, 1);
+    qh = _mm256_subs_epu8(qh, _mm256_set1_epi8(1));
+    qh = _mm256_avg_epu8(qh, _mm256_avg_epu8(qh, _mm256_setzero_si256()));
+    qh = _mm256_and_si256(_mm256_srli_epi16(qh, 6), _mm256_set1_epi8(3));
+    const __m256i qy_qh = _mm256_inserti128_si256(
+        _mm256_castsi128_si256(_mm_loadu_si128((const __m128i *) (y0->qs + 240))),
+        _mm_loadu_si128((const __m128i *) (y1->qs + 240)), 1);
+    const __m256i acc2 = _mm256_dpbusd_epi32(_mm256_setzero_si256(), qh, qy_qh);
+    const __m256i acc_rest = _mm256_add_epi32(acc1, acc2);
+
+    const __m256i qs0_0 = _mm512_castsi512_si256(acc0);
+    const __m256i qs0_1 = _mm512_extracti64x4_epi64(acc0, 1);
+    const __m256i rest0 = _mm256_inserti128_si256(_mm256_setzero_si256(), _mm256_castsi256_si128(acc_rest), 0);
+    const __m256i rest1 = _mm256_inserti128_si256(_mm256_setzero_si256(), _mm256_extracti128_si256(acc_rest, 1), 0);
+    const __m256i total0 = _mm256_add_epi32(qs0_0, rest0);
+    const __m256i total1 = _mm256_add_epi32(qs0_1, rest1);
+
+    const __m256i ones = _mm256_set1_epi16(1);
+    const int sum_y0 = hsum_i32_8(_mm256_madd_epi16(_mm256_loadu_si256((const __m256i *) y0->bsums), ones));
+    const int sum_y1 = hsum_i32_8(_mm256_madd_epi16(_mm256_loadu_si256((const __m256i *) y1->bsums), ones));
+    *out0 = (float) (hsum_i32_8(total0) - sum_y0) * (GGML_CPU_FP16_TO_FP32(x0->d) * y0->d);
+    *out1 = (float) (hsum_i32_8(total1) - sum_y1) * (GGML_CPU_FP16_TO_FP32(x1->d) * y1->d);
+}
+#endif
+
 void ggml_vec_dot_tq1_0_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
     assert(nrc == 1);
     UNUSED(nrc);
@@ -1514,7 +1645,21 @@ void ggml_vec_dot_tq1_0_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
 
     const int nb = n / QK_K;
 
-#if defined(__AVX2__)
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__) && defined(__AVX512VNNI__) && defined(__AVX512VBMI__)
+    float sumf = 0.0f;
+    int i = 0;
+    for (; i + 1 < nb; i += 2) {
+        float s0, s1;
+        tq1_0_dot_2blocks_avx512(&x[i], &x[i + 1], &y[i], &y[i + 1], &s0, &s1);
+        sumf += s0 + s1;
+    }
+    if (i < nb) {
+        float s0, s1;
+        tq1_0_dot_2blocks_avx512(&x[i], &x[i], &y[i], &y[i], &s0, &s1);
+        sumf += s0;
+    }
+    *s = sumf;
+#elif defined(__AVX2__)
     __m256 sumf = _mm256_setzero_ps();
 
     for (int i = 0; i < nb; ++i) {

@@ -22,11 +22,15 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
     const uint tid = gl_LocalInvocationID.x;
 
     for (uint q = tid; q < 256u; q += gl_WorkGroupSize.x) {
-        const uint t0 = tq1_0_trit(q, 0u);
-        const uint t1 = tq1_0_trit(q, 1u);
-        const uint t2 = tq1_0_trit(q, 2u);
-        const uint t3 = tq1_0_trit(q, 3u);
-        const uint t4 = tq1_0_trit(q, 4u);
+        const uint q1 = (q * 3u) & 255u;
+        const uint q2 = (q1 * 3u) & 255u;
+        const uint q3 = (q2 * 3u) & 255u;
+        const uint q4 = (q3 * 3u) & 255u;
+        const uint t0 = (q * 3u) >> 8;
+        const uint t1 = (q1 * 3u) >> 8;
+        const uint t2 = (q2 * 3u) >> 8;
+        const uint t3 = (q3 * 3u) >> 8;
+        const uint t4 = (q4 * 3u) >> 8;
         tq1_0_lut03[q] = t0 | (t1 << 8) | (t2 << 16) | (t3 << 24);
         tq1_0_lut4[q]  = float(t4) - 1.0f;
     }

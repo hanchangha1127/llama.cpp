@@ -815,6 +815,128 @@ static int test_tq1_58_cpu_cache(bool verbose) {
     return failed;
 }
 
+static int test_tq1_58_cpu_range_cache(bool verbose) {
+    const auto * tq1 = ggml_get_type_traits_cpu(GGML_TYPE_TQ1_58);
+    const auto * q8k = ggml_get_type_traits_cpu(GGML_TYPE_Q8_K);
+    if (tq1 == nullptr || q8k == nullptr || tq1->vec_dot == nullptr || q8k->from_float == nullptr) {
+        return 1;
+    }
+
+    const int nblocks = 8;
+    const int n       = nblocks * 256;
+    const int nrows   = 4;
+    const size_t row_bytes = ggml_row_size(GGML_TYPE_TQ1_58, n);
+    std::vector<float> yf(n);
+    for (int i = 0; i < n; ++i) {
+        yf[i] = 0.01f * (float) ((i % 19) - 9);
+    }
+    std::vector<uint8_t> qy(ggml_row_size(GGML_TYPE_Q8_K, n));
+    q8k->from_float(yf.data(), qy.data(), n);
+
+    std::vector<uint8_t> rows((size_t) nrows * row_bytes);
+    std::vector<float> ref(nrows);
+    for (int r = 0; r < nrows; ++r) {
+        std::vector<float> xf(n);
+        for (int i = 0; i < n; ++i) {
+            xf[i] = 0.5f * std::cos(0.03f * (float) (i + 7 * r)) + 0.2f * (float) (r - 1);
+        }
+        tq1->from_float(xf.data(), rows.data() + (size_t) r * row_bytes, n);
+        tq1->vec_dot(n, &ref[r], sizeof(float), rows.data() + (size_t) r * row_bytes, 0, qy.data(), 0, 1);
+    }
+
+    ggml_init_params ip = { 16 * 1024 * 1024, nullptr, true };
+    ggml_context * ctx = ggml_init(ip);
+    ggml_tensor * src1 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, 1);
+    ggml_tensor * src0 = ggml_new_tensor_2d(ctx, GGML_TYPE_TQ1_58, n, nrows);
+    ggml_tensor * dst  = ggml_mul_mat(ctx, src0, src1);
+    ggml_cgraph * gf = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf, dst);
+
+    ggml_backend_t backend = ggml_backend_cpu_init();
+    ggml_backend_cpu_set_n_threads(backend, 4);
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+    ggml_backend_tensor_set(src1, yf.data(), 0, ggml_nbytes(src1));
+    ggml_backend_tensor_set(src0, rows.data(), 0, ggml_nbytes(src0));
+
+    std::vector<float> out(nrows);
+    ggml_backend_graph_compute(backend, gf);
+    ggml_backend_tensor_get(dst, out.data(), 0, ggml_nbytes(dst));
+    const float tol = 1e-4f * std::max(1.0f, std::fabs(ref[0]));
+    bool failed = false;
+    for (int r = 0; r < nrows; ++r) {
+        if (std::fabs(out[r] - ref[r]) > tol) {
+            failed = true;
+        }
+    }
+
+    // Mutate one row through the backend API and verify range invalidation refreshes the shadow.
+    std::vector<uint8_t> alt(row_bytes);
+    {
+        std::vector<float> xf(n);
+        for (int i = 0; i < n; ++i) {
+            xf[i] = -0.4f * std::sin(0.05f * (float) i);
+        }
+        tq1->from_float(xf.data(), alt.data(), n);
+    }
+    float alt_ref = 0.0f;
+    tq1->vec_dot(n, &alt_ref, sizeof(float), alt.data(), 0, qy.data(), 0, 1);
+    const int mutate_row = 2;
+    ggml_backend_tensor_set(src0, alt.data(), (size_t) mutate_row * row_bytes, row_bytes);
+    ggml_backend_graph_compute(backend, gf);
+    ggml_backend_tensor_get(dst, out.data(), 0, ggml_nbytes(dst));
+    if (std::fabs(out[mutate_row] - alt_ref) > tol) {
+        failed = true;
+    }
+    for (int r = 0; r < nrows; ++r) {
+        if (r != mutate_row && std::fabs(out[r] - ref[r]) > tol) {
+            failed = true;
+        }
+    }
+
+    // Concurrent readers of the range-cached tensor while the main thread repeatedly
+    // invalidates and re-prepares the range through backend tensor writes and graph computes.
+    {
+        ggml_backend_tensor_set(src0, rows.data(), 0, ggml_nbytes(src0));
+        ggml_backend_graph_compute(backend, gf);
+        std::atomic<bool> stop{false};
+        std::atomic<bool> bad{false};
+        std::vector<std::thread> readers;
+        for (int th = 0; th < 4; ++th) {
+            readers.emplace_back([&]() {
+                while (!stop.load(std::memory_order_relaxed)) {
+                    for (int r = 0; r < nrows; ++r) {
+                        float got = 0.0f;
+                        tq1->vec_dot(n, &got, sizeof(float), (const uint8_t *) src0->data + (size_t) r * row_bytes, 0, qy.data(), 0, 1);
+                        if (std::fabs(got - ref[r]) > tol) {
+                            bad.store(true, std::memory_order_relaxed);
+                        }
+                    }
+                }
+            });
+        }
+        for (int iter = 0; iter < 16; ++iter) {
+            ggml_backend_tensor_set(src0, rows.data() + (size_t) mutate_row * row_bytes, (size_t) mutate_row * row_bytes, row_bytes);
+            ggml_backend_graph_compute(backend, gf);
+        }
+        stop.store(true, std::memory_order_relaxed);
+        for (auto & th : readers) {
+            th.join();
+        }
+        if (bad.load()) {
+            failed = true;
+        }
+    }
+
+    ggml_backend_buffer_free(buf);
+    ggml_backend_free(backend);
+    ggml_free(ctx);
+
+    if (failed || verbose) {
+        printf("%5s CPU range cache:               %s\n", ggml_type_name(GGML_TYPE_TQ1_58), RESULT_STR[failed]);
+    }
+    return failed;
+}
+
 int main(int argc, char * argv[]) {
     bool verbose = false;
 
@@ -844,6 +966,7 @@ int main(int argc, char * argv[]) {
     num_failed += test_tq1_58_imatrix(verbose);
     num_failed += test_fp4_and_tq1_58_validate(verbose);
     num_failed += test_tq1_58_cpu_cache(verbose);
+    num_failed += test_tq1_58_cpu_range_cache(verbose);
 
     if (num_failed || verbose) {
         printf("%d tests failed\n", num_failed);

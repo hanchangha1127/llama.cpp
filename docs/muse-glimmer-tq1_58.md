@@ -16,20 +16,22 @@ language-model FFN weights were quantized to {-1, 0, +1} and packed as base-3:
 ## Implemented backends
 
 - CPU: dequantize_row_tq1_58, quantize_row_tq1_58_ref, and a shared TQ1_0
-  row-shadow cache. Each TQ1_58 row is converted once to TQ1_0 (54-byte blocks)
-  and then evaluated with the standard AVX2/AVX-512 TQ1_0 q8_K vec_dot. The
-  cache is shared across threads using 128 cache-line-padded (64B) distributed
-  reader counters with a writer-drain invalidation protocol (eliminating
-  use-after-free races on concurrent free/invalidation without cross-core hit
-  contention), keyed by row pointer plus a signature covering `nblocks`, `qs`
-  head/tail bytes, and FP16 scales, and uses about 4.4 GB extra RAM for the
-  pure model. `ggml_backend_buffer_free()` invalidates matching ranges for all
+  shadow cache. Contiguous 2D TQ1_58 matmul tensors allocate one contiguous
+  TQ1_0 shadow range per tensor (54-byte blocks, about 4.4 GB extra RAM for the
+  pure model), populated lazily per row, and rows are resolved through a
+  thread-local range cache without per-row hash lookups or signature checks.
+  Non-contiguous and direct row callers use the existing pointer+signature row
+  cache. Both paths use 128 cache-line-padded (64B) distributed reader counters
+  with a writer-drain invalidation protocol, with reader depth amortized per
+  matmul chunk. `ggml_backend_buffer_free()` invalidates matching ranges for all
   host buffers (including `mmap`/`from_ptr` and pinned host buffers) using
-  interval-overlap checks alongside set/clear/copy hooks, so row shadows are
-  released when models or buffers are freed or partially mutated. Row
-  conversion decodes 16 trits through four 81-entry lookup digits instead of
-  per-trit div/mod loops. CPU text-only generation measured 3.47 +/- 0.14 tok/s
-  on 32 threads (up from 2.98 tok/s in the earlier release). The original
+  interval-overlap checks alongside set/clear/copy hooks. Row conversion decodes
+  16 trits through four 81-entry lookup digits instead of per-trit div/mod
+  loops. On AVX-512 VBMI+VNNI CPUs, `ggml_vec_dot_tq1_0_q8_K` processes two
+  blocks at a time with byte-LUT decode and VNNI accumulation; AVX2 remains the
+  fallback. CPU text-only generation on 32 threads measured 4.63 +/- 0.07 tok/s
+  on TQ1_58 (up from 3.47 +/- 0.14 tok/s before the range cache/AVX-512 work)
+  and 4.72 +/- 0.03 tok/s on the TQ1_0 compatibility repack. The original
   ggml_vec_dot_tq1_58_q8_0 LUT path remains available for direct q8_0 callers.
 - CUDA/HIP (shared ggml-cuda sources): dedicated single-block-per-thread
   `dequantize_block_tq1_58` and early-exit multiply-high `dequantize_tq1_58`
@@ -245,9 +247,11 @@ pure text GGUF, short context (-p 128 -n 64 -r 2):
   workloads measured 12.58 vs 12.86 t/s TG and 125.05 vs 141.09 t/s PP, so
   absolute numbers are resource-load dependent). Shadow memory drops by about
   5.3 GB deterministically.
-- CPU fallback on 32 threads (-p 0 -n 32 -ngl 0): 2.98 +/- 0.02 t/s before the
-  cache/range-invalidation changes, 3.47 +/- 0.14 t/s after the distributed
-  reader-counter RW-lock and host-buffer invalidation fixes (+16%).
+- CPU fallback on 32 threads: 2.98 +/- 0.02 t/s before the cache/invalidation
+  work, 3.47 +/- 0.14 t/s after the distributed reader-counter fixes, and
+  4.63 +/- 0.07 t/s with the contiguous range cache and AVX-512 VBMI+VNNI
+  TQ1_0 dot kernel (+33% over the previous release, +55% over the initial
+  CPU path; TQ1_0 compatibility repack measured 4.72 +/- 0.03 t/s).
 - Vulkan TQ1_58 (lazy GPU `TQ1_0` shadow + `mul_mmq_cm1` integer coopmat PP
   with fused 128-element half-block prefetch & SWAR unpack + LUT-accelerated
   `mul_mat_vec_tq1_0.comp` with `NUM_ROWS = 4` + native Vulkan FP4 KV):
@@ -263,7 +267,7 @@ The pure and hybrid F16 KV greedy outputs matched on Vulkan and ROCm0
 token-for-token, and Vulkan native FP4 KV produced coherent output.
 `test-backend-ops` passed 19/19 TQ1_58 `MUL_MAT` cases on ROCm0 and CPU
 (including `m=70, n=1/4` and non-contiguous `k_v=768`) and 18/18 on Vulkan0
-(both shadow ON and `GGML_VK_TQ1_58_NO_SHADOW=1`), plus 16/16 `MUL_MAT` tq1_0
+  (both shadow ON and `GGML_VK_TQ1_58_NO_SHADOW=1`), plus 16/16 `MUL_MAT` tq1_0
 and 16/16 `MUL_MAT_ID` tq1_58/tq1_0 on Vulkan0, 8/8 `GET_ROWS` tq1_58
 (ROCm0/Vulkan0), 8/8 `SET_ROWS` fp4, 5/5 `CPY` fp4, and 25/25 `FLASH_ATTN_EXT`
 fp4 across ROCm0, CPU (now AVX2-vectorized), and Vulkan0 (alongside 16/16
@@ -271,7 +275,8 @@ TQ1_0, 51/51 TQ2_0, 102/102 Q4_1, 4740/4740 `FLASH_ATTN_EXT`, and 212/212
 `SET_ROWS` on ROCm0); `test-quantize-fns` passed all CPU tests including AVX2
 `ggml_vec_dot_fp4_q8_0` (`dot product error = 0.023231`), 4-row imatrix
 weighting, FP4/TQ1_58 validation, scale-only/partial-row/`from_ptr`
-invalidation, and a 4-thread concurrent reader/free stress test.
+  invalidation, a 4-thread concurrent reader/free stress test, and the
+  graph-compute range-cache mutation/concurrency test.
 
 Latest full-power ROCm0 verification (`-t 1 -b 2048 -ub 512 -ngl 99 -fa 1 -ctk fp4 -ctv fp4`,
 after Pass 3 `mmq-load-tiles.cuh` 32-bit `memcpy` load, 32-bit B81 extraction, and RDNA4_M FA tile guard):
@@ -527,11 +532,13 @@ VL launcher keeps `-t 8` because the vision path was not part of this sweep.
   repacks, and the repacker/QAT scripts under `scripts/`.
 - Tests and CI: `test-quantize-fns` covers TQ1_58 roundtrip, 4-row imatrix
   weighting, FP4/TQ1_58 row validation, and CPU row-cache invalidation
-  (scale-only, partial-row, `from_ptr` buffer free, and 4-thread concurrent
-  stress); `test-backend-ops` covers 19/19 TQ1_58 `MUL_MAT` cases on CPU/ROCm0
-  (18/18 on Vulkan0) plus 8/8 `SET_ROWS` fp4, 5/5 `CPY` fp4, and 25/25
-  `FLASH_ATTN_EXT` fp4 across CPU, ROCm0, and Vulkan0; `gguf-py/tests` (21
-  tests) covers TQ1_58/FP4 quantizers, layer parsing, and lossless repacking.
+  (scale-only, partial-row, `from_ptr` buffer free, 4-thread concurrent stress,
+  and the graph-compute range-cache mutation/concurrency test);
+  `test-backend-ops` covers 19/19 TQ1_58 `MUL_MAT` cases on CPU/ROCm0 (18/18
+  on Vulkan0), 16/16 TQ1_0 `MUL_MAT` on CPU/Vulkan0, plus 8/8 `SET_ROWS` fp4,
+  5/5 `CPY` fp4, and 25/25 `FLASH_ATTN_EXT` fp4 across CPU, ROCm0, and
+  Vulkan0; `gguf-py/tests` (23 tests) covers TQ1_58/FP4 quantizers, layer
+  parsing, lossless repacking, `sync_vl_ffn`, and `qat_sequential`.
   `.github/workflows/muse-glimmer.yml` runs the CPU tests (`test-quantize-fns`,
   `test-backend-ops` TQ1_58 + FP4, pytest) and a Vulkan shader/backend build on
   Ubuntu runners.

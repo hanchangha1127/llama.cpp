@@ -1245,6 +1245,11 @@ static void ggml_compute_forward_mul_mat_one_chunk(
         return;
     }
 
+    const bool tq1_58_reader = type == GGML_TYPE_TQ1_58;
+    if (tq1_58_reader) {
+        ggml_cpu_tq1_58_reader_enter();
+    }
+
     const void * wdata = (src1->type == vec_dot_type) ? src1->data : params->wdata;
     const size_t row_size = ggml_row_size(vec_dot_type, ne10);
 
@@ -1309,6 +1314,10 @@ static void ggml_compute_forward_mul_mat_one_chunk(
                 }
             }
         }
+    }
+
+    if (tq1_58_reader) {
+        ggml_cpu_tq1_58_reader_exit();
     }
 }
 
@@ -1499,6 +1508,11 @@ UseGgmlGemm1:;
     #endif
     }
 
+    if (ith == 0 && src0->type == GGML_TYPE_TQ1_58 && src0->ne[2] == 1 && src0->ne[3] == 1 &&
+            src0->nb[1] == ggml_row_size(GGML_TYPE_TQ1_58, src0->ne[0])) {
+        ggml_cpu_tq1_58_prepare_range(src0->data, src0->ne[1], src0->ne[0]);
+    }
+
     if (ith == 0) {
         // Every thread starts at ith, so the first unprocessed chunk is nth.  This save a bit of coordination right at the start.
         atomic_store_explicit(&params->threadpool->current_chunk, nth, memory_order_relaxed);
@@ -1644,6 +1658,11 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
 
     float tmp[16];
 
+    const bool tq1_58_reader = type == GGML_TYPE_TQ1_58;
+    if (tq1_58_reader) {
+        ggml_cpu_tq1_58_reader_enter();
+    }
+
     for (int64_t iir1 = ir1_start; iir1 < ir1_end; iir1 += blck_1) {
         for (int64_t iir0 = ir0_start; iir0 < ir0_end; iir0 += blck_0) {
             for (int64_t ir1 = iir1; ir1 < iir1 + blck_1 && ir1 < ir1_end; ++ir1) {
@@ -1676,6 +1695,10 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
                 from_float_dst(tmp, dst_col + iir0*nb0, MIN(iir0 + blck_0, ir0_end) - iir0);
             }
         }
+    }
+
+    if (tq1_58_reader) {
+        ggml_cpu_tq1_58_reader_exit();
     }
 }
 

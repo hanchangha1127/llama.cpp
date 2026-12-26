@@ -65,9 +65,12 @@ void ggml_vec_dot_ptq1_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const v
 void ggml_vec_dot_tq1_58_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
 void ggml_vec_dot_tq1_58_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
 
-// Frees or invalidates the cached TQ1_58 -> TQ1_0 CPU row shadows.
+// Frees or invalidates the cached TQ1_58 -> TQ1_0 CPU shadows (row and contiguous range caches).
 void ggml_cpu_tq1_58_cache_clear(void);
 void ggml_cpu_tq1_58_cache_invalidate_range(const void * base, size_t size);
+void ggml_cpu_tq1_58_prepare_range(const void * base, int64_t nrows, int64_t ncols);
+void ggml_cpu_tq1_58_reader_enter(void);
+void ggml_cpu_tq1_58_reader_exit(void);
 void ggml_vec_dot_fp4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
 void ggml_vec_dot_tq2_0_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
 
